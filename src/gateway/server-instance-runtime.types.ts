@@ -38,7 +38,11 @@ export type GatewayRecoveryRuntime = {
     timeoutMs?: number,
     options?: GatewayInstanceAgentDispatchOptions,
   ) => Promise<T>;
-  waitForAgent: <T = unknown>(params: AgentWaitParams, timeoutMs?: number) => Promise<T>;
+  waitForAgent: <T = unknown>(
+    params: AgentWaitParams,
+    timeoutMs?: number,
+    observer?: "subagent-registry",
+  ) => Promise<T>;
   sendRecoveryNotice: (params: {
     channel: string;
     to: string;

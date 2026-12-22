@@ -591,7 +591,8 @@ export async function waitForAgentJob(params: {
   timeoutMs: number;
   ignoreCachedSnapshot?: boolean;
   source?: "chat";
-}): Promise<AgentJobTerminalSnapshot | null> {
+  recovery?: { signal: AbortSignal; hasOwner: () => boolean };
+}): Promise<AgentJobTerminalSnapshot | "draining" | null> {
   ensureAgentRunListener();
   const afterVersion = params.ignoreCachedSnapshot ? agentJobState.version : -1;
   const cached = getAgentRunSnapshot({
@@ -609,12 +610,14 @@ export async function waitForAgentJob(params: {
   return await new Promise((resolve) => {
     let settled = false;
     let removeWaiter = () => {};
-    const finish = (snapshot: AgentJobTerminalSnapshot | null) => {
+    const { recovery } = params;
+    const finish = (snapshot: AgentJobTerminalSnapshot | "draining" | null) => {
       if (settled) {
         return;
       }
       settled = true;
       clearTimeout(timeoutHandle);
+      recovery?.signal.removeEventListener("abort", onDrain);
       removeWaiter();
       resolve(snapshot);
     };
@@ -632,6 +635,20 @@ export async function waitForAgentJob(params: {
         finish(publicSnapshot(snapshot));
       }
     };
+    function onDrain() {
+      // Do not cut off active work or publish a pending lifecycle error by
+      // removing its last observer during the terminal retry window.
+      if (
+        settled ||
+        agentRunStarts.has(params.runId) ||
+        pendingAgentRunErrors.has(params.runId) ||
+        pendingAgentRunTimeouts.has(params.runId) ||
+        recovery?.hasOwner()
+      ) {
+        return;
+      }
+      finish("draining");
+    }
     removeWaiter = addAgentRunWaiter(params.runId, onWake);
     const timeoutHandle = setSafeTimeout(() => {
       if (!params.source) {
@@ -660,6 +677,13 @@ export async function waitForAgentJob(params: {
     }, params.timeoutMs);
     timeoutHandle.unref?.();
     onWake();
+    if (!settled && recovery) {
+      if (recovery.signal.aborted) {
+        onDrain();
+      } else {
+        recovery.signal.addEventListener("abort", onDrain, { once: true });
+      }
+    }
   });
 }
 

@@ -449,6 +449,7 @@ const subagentRunManager = createSubagentRunManager({
         return await gatewayRuntime.waitForAgent<T>(
           (request.params ?? {}) as AgentWaitParams,
           request.timeoutMs ?? undefined,
+          "subagent-registry",
         );
       }
     }

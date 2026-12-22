@@ -1,6 +1,9 @@
+import { getEventListeners } from "node:events";
+import { setImmediate as nextTick } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS } from "../../packages/gateway-client/src/timeouts.js";
 import type { ChannelPlugin } from "../channels/plugins/types.public.js";
+import { emitAgentEvent } from "../infra/agent-events.js";
 import type { GatewayNativeApprovalMethod } from "../infra/approval-gateway-runtime-methods.js";
 import type { ExecApprovalRequest } from "../infra/exec-approvals.js";
 import {
@@ -8,9 +11,17 @@ import {
   restoreActivePluginRegistrySnapshot,
   stageActivePluginRegistry,
 } from "../plugins/runtime.js";
-import { getActiveGatewayRootWorkCount } from "../process/gateway-work-admission.js";
+import {
+  beginGatewayRestartSignalAdmission,
+  getActiveGatewayRootWorkCount,
+  getActiveGatewayRootWorkHolders,
+  getGatewayRestartDrainSignal,
+  markGatewayRestartDraining,
+  resetGatewayWorkAdmission,
+} from "../process/gateway-work-admission.js";
 import { createTestRegistry } from "../test-utils/channel-plugins.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
+import { setGatewayDedupeEntry } from "./agent-turn/agent-job.js";
 import { captureAgentTurnPrincipal } from "./agent-turn/principal.js";
 import { APPROVALS_SCOPE, WRITE_SCOPE } from "./method-scopes.js";
 import { createGatewayMethodRegistry } from "./methods/registry.js";
@@ -378,6 +389,112 @@ describe("createGatewayInstanceRuntime", () => {
       }
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe("recovery wait drain", () => {
+  function setup() {
+    const context = createContext();
+    const registry = createRegistry({});
+    const runtime = createGatewayInstanceRuntime({
+      getContext: () => context,
+      getMethodRegistry: () => registry,
+      isDispatchAvailable: () => true,
+    });
+    function finish(runId: string) {
+      setGatewayDedupeEntry({
+        dedupe: context.dedupe,
+        key: `agent:${runId}`,
+        entry: {
+          ts: Date.now(),
+          ok: true,
+          payload: { runId, status: "ok", startedAt: 100, endedAt: 200 },
+        },
+      });
+    }
+    const wait = (runId: string) =>
+      runtime.recovery.waitForAgent({ runId, timeoutMs: 60_000 }, undefined, "subagent-registry");
+    return { runtime, wait, finish, context };
+  }
+
+  it("releases two passive observers only on committed drain and leaves both runs open", async () => {
+    const { runtime, wait, finish } = setup();
+    const ids = ["recover-a", "recover-b"];
+    const signal = getGatewayRestartDrainSignal();
+    const listeners = getEventListeners(signal, "abort").length;
+    const results = Promise.all(ids.map(wait));
+    try {
+      await vi.waitFor(() =>
+        expect(getActiveGatewayRootWorkHolders()).toEqual(["ws:agent.wait (2)"]),
+      );
+      const fence = beginGatewayRestartSignalAdmission();
+      expect(fence).not.toBeNull();
+      expect(signal.aborted).toBe(false);
+      expect(getActiveGatewayRootWorkCount()).toBe(2);
+      fence?.rollback();
+      expect(getActiveGatewayRootWorkCount()).toBe(2);
+      markGatewayRestartDraining();
+      await vi.waitFor(() => expect(getActiveGatewayRootWorkCount()).toBe(0));
+      await expect(results).resolves.toEqual(
+        ids.map((runId) => ({ runId, status: "pending", timeoutPhase: "gateway_draining" })),
+      );
+      expect(getEventListeners(signal, "abort").length).toBe(listeners);
+      resetGatewayWorkAdmission();
+      for (const runId of ids) {
+        await expect(runtime.recovery.waitForAgent({ runId, timeoutMs: 0 })).resolves.toMatchObject(
+          { status: "timeout", timeoutPhase: "queue" },
+        );
+        finish(runId);
+        await expect(wait(runId)).resolves.toMatchObject({ status: "ok", endedAt: 200 });
+      }
+    } finally {
+      ids.forEach(finish);
+      await results;
+      runtime.close();
+      resetGatewayWorkAdmission();
+    }
+  });
+
+  it("preserves lifecycle owners, unrelated observers and the terminal result during drain", async () => {
+    const { runtime, wait, finish } = setup();
+    const runId = "recovery-live";
+    const outsideId = "outside-recovery";
+    const approvalId = "approval-followup";
+    const facade = await runtime.createAgentTurnFacade({
+      client: createSyntheticPluginRuntimeClient({ scopes: [WRITE_SCOPE] }),
+    });
+    const results = Promise.all([
+      wait(runId),
+      facade.wait({ runId: outsideId, timeoutMs: 60_000 }),
+      runtime.recovery.waitForAgent({ runId: approvalId, timeoutMs: 60_000 }),
+    ]);
+    try {
+      await vi.waitFor(() => expect(getActiveGatewayRootWorkCount()).toBe(3));
+      emitAgentEvent({ runId, stream: "lifecycle", data: { phase: "start", startedAt: 100 } });
+      markGatewayRestartDraining();
+      await nextTick();
+      expect(getActiveGatewayRootWorkCount()).toBe(3);
+      emitAgentEvent({
+        runId,
+        stream: "lifecycle",
+        data: { phase: "end", startedAt: 100, endedAt: 200 },
+      });
+      finish(outsideId);
+      finish(approvalId);
+      await expect(results).resolves.toMatchObject([
+        { status: "ok" },
+        { status: "ok" },
+        { status: "ok" },
+      ]);
+      expect(getActiveGatewayRootWorkCount()).toBe(0);
+    } finally {
+      finish(runId);
+      finish(outsideId);
+      finish(approvalId);
+      await results;
+      runtime.close();
+      resetGatewayWorkAdmission();
     }
   });
 });

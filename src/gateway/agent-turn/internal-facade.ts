@@ -31,6 +31,7 @@ import type { AgentTurnIo } from "./types.js";
 
 type InternalAgentTurnFacadeOptions = InternalAgentTurnPrincipalOptions & {
   getContext: () => GatewayRequestOptions["context"];
+  recoveryDrain?: AbortSignal;
   getMethodRegistry?: () => GatewayMethodRegistry;
 };
 
@@ -237,7 +238,11 @@ export function createInternalAgentTurnFacade(
     const result = runWithGatewayRequestEnvelope(
       method,
       options.client,
-      () => createAgentTurnService({ context, isWebchatConnect }).waitForTurn(params),
+      () =>
+        createAgentTurnService({ context, isWebchatConnect }).waitForTurn(
+          params,
+          options.recoveryDrain,
+        ),
       {
         context,
         isWebchatConnect,

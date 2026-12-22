@@ -12,6 +12,7 @@ import type {
 } from "../infra/approval-gateway-runtime.types.js";
 import { createApprovalNativeRouteCoordinator } from "../infra/approval-native-route-coordinator.js";
 import type { ChannelApprovalKind } from "../infra/approval-types.js";
+import { getGatewayRestartDrainSignal } from "../process/gateway-work-admission.js";
 import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
 import { createInternalAgentTurnFacade } from "./agent-turn/internal-facade.js";
 import type { InternalAgentTurnPrincipalOptions } from "./agent-turn/internal-facade.types.js";
@@ -63,13 +64,17 @@ export function createGatewayInstanceRuntime(
     }
   };
 
-  const createAgentTurnFacade = (principal: InternalAgentTurnPrincipalOptions) => {
+  const createAgentTurnFacade = (
+    principal: InternalAgentTurnPrincipalOptions,
+    recoveryDrain?: AbortSignal,
+  ) => {
     const assertContextCurrent = () => {
       assertDispatchAvailable("agent turn");
       principal.assertContextCurrent?.();
     };
     return createInternalAgentTurnFacade({
       ...principal,
+      recoveryDrain,
       assertContextCurrent,
       getContext: options.getContext,
       getMethodRegistry: options.getMethodRegistry,
@@ -103,6 +108,12 @@ export function createGatewayInstanceRuntime(
   const recoveryAgentTurns = createAgentTurnFacade({
     client: recoveryClient,
   });
+  // Registry waits are reconstructible on the next activation. Approval
+  // follow-ups and other recovery clients must keep their wait contracts.
+  const registryObservers = createAgentTurnFacade(
+    { client: recoveryClient },
+    getGatewayRestartDrainSignal(),
+  );
   const recoveryControlMethods = new Set(["chat.abort"]);
   const approvalClient = createSyntheticPluginRuntimeClient({
     operatorRoleActor: { kind: "system" },
@@ -171,9 +182,14 @@ export function createGatewayInstanceRuntime(
         cancelSubagentCompletionToolHandoff(delegatedToolPolicyHandoffId);
       }
     },
-    waitForAgent: async <T>(payload: AgentWaitParams, timeoutMs?: number) => {
+    waitForAgent: async <T>(
+      payload: AgentWaitParams,
+      timeoutMs?: number,
+      observer?: "subagent-registry",
+    ) => {
       assertDispatchAvailable("agent.wait");
-      return await recoveryAgentTurns.wait<T>(payload, timeoutMs);
+      const turns = observer === "subagent-registry" ? registryObservers : recoveryAgentTurns;
+      return await turns.wait<T>(payload, timeoutMs);
     },
     sendRecoveryNotice: async (payload) => {
       if (closed || !options.isDispatchAvailable()) {

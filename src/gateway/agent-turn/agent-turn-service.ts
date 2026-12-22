@@ -9,6 +9,7 @@ import {
 import { mergeSessionEntry, type SessionEntry } from "../../config/sessions.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { getAgentEventLifecycleGeneration } from "../../infra/agent-events.js";
+import { getAgentRunContext } from "../../infra/agent-run-registry.js";
 import { normalizeDeliveryContext } from "../../utils/delivery-context.shared.js";
 import { discardPreparedInboundMedia, type OffloadedRef } from "../chat-attachments.js";
 import { errorShapeFromError } from "../error-shape.js";
@@ -650,7 +651,7 @@ export function createAgentTurnService(
     }
   };
 
-  const waitForTurn = async (params: AgentWaitParams) => {
+  const waitForTurn = async (params: AgentWaitParams, recoveryDrain?: AbortSignal) => {
     const runId = (params.runId ?? "").trim();
     const timeoutMs =
       typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs)
@@ -677,10 +678,23 @@ export function createAgentTurnService(
       runId,
       timeoutMs,
       ...(hasActiveChatRun ? { source: "chat" } : {}),
+      // A run can acquire an owner after wait registration. Recheck on drain.
+      recovery:
+        recoveryDrain && !activeChatEntry
+          ? {
+              signal: recoveryDrain,
+              hasOwner: () =>
+                context.chatAbortControllers.has(runId) || getAgentRunContext(runId) !== undefined,
+            }
+          : undefined,
     });
     const queuedAfterWait = queuedResult();
     if (queuedAfterWait) {
       return queuedAfterWait;
+    }
+    if (snapshot === "draining") {
+      // No terminal observation or timeout. Preserve the durable recovery obligation.
+      return { runId, status: "pending" as const, timeoutPhase: "gateway_draining" as const };
     }
     if (!snapshot) {
       const activeRunRegistered = activeChatEntry !== undefined;
