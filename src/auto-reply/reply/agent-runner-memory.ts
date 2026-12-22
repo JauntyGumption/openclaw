@@ -1409,6 +1409,12 @@ export async function runMemoryFlushIfNeeded(params: {
     entry && (!hasFreshPersistedPromptTokens || shouldReadTranscriptForOutput),
   );
 
+  // A settled cycle cannot flush again, even via the size threshold. Keep the
+  // usage refresh path for stale or near-limit totals before preflight.
+  if (entry && !shouldReadTranscript && hasAlreadyFlushedForCurrentCompaction(entry)) {
+    return { sessionEntry: entry, outcome: "skipped" };
+  }
+
   const forceFlushTranscriptBytes = memoryFlushPlan.forceFlushTranscriptBytes;
   const shouldCheckTranscriptSizeForForcedFlush = Boolean(
     entry && Number.isFinite(forceFlushTranscriptBytes) && forceFlushTranscriptBytes > 0,

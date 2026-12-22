@@ -17,6 +17,7 @@ import type { CompactionAccountingFact } from "../../agents/embedded-agent-runne
 import type { EmbeddedAgentRunResult } from "../../agents/embedded-agent-runner/types.js";
 import type { ModelFallbackAttemptProvenance } from "../../agents/model-fallback.types.js";
 import type { InternalSessionEntry as SessionEntry } from "../../config/sessions.js";
+import * as sessionAccess from "../../config/sessions/session-accessor.js";
 import {
   loadSessionEntry,
   readSessionTranscriptMessageEvents,
@@ -630,6 +631,38 @@ describe("runMemoryFlushIfNeeded", () => {
     expect(compactEmbeddedAgentSessionMock).not.toHaveBeenCalled();
     expect(resolver).toHaveBeenCalledWith(expect.objectContaining({ contextWindowTokens: 32_000 }));
   });
+
+  it.each([
+    ["settled and fresh", 8_000, true, 1, false],
+    ["settled but stale", 8_000, false, 1, true],
+    ["settled near threshold", 75_500, true, 1, true],
+    ["new cycle", 8_000, true, 0, true],
+  ] as const)(
+    "avoids redundant flush reads only when safe (%s)",
+    async (_label, totalTokens, totalTokensFresh, lastFlush, shouldRead) => {
+      const entry = createFlushSessionEntry({
+        totalTokens,
+        totalTokensFresh,
+        memoryFlush: { kind: "succeeded", compactionCount: lastFlush },
+      });
+      const storePath = path.join(rootDir, "sessions.json");
+      await writeTestSessionStore(storePath, "main", entry);
+      const stats = vi.spyOn(sessionAccess, "readSessionTranscriptActiveStats");
+      const events = vi.spyOn(sessionAccess, "readRecentSessionTranscriptActiveEvents");
+      try {
+        const result = await runDefaultMemoryFlush(entry, { storePath, promptForEstimate: "hi" });
+        expect(result.outcome).toBe("skipped");
+        expect(runEmbeddedAgentEntryMock).not.toHaveBeenCalled();
+        expect([stats.mock.calls.length, events.mock.calls.length]).toEqual(
+          shouldRead ? [1, 1] : [0, 0],
+        );
+        expect(result.sessionEntry?.memoryFlush).toEqual(entry.memoryFlush);
+      } finally {
+        stats.mockRestore();
+        events.mockRestore();
+      }
+    },
+  );
 
   it.each([
     ["default", 8_767, false, false],
@@ -2648,7 +2681,7 @@ describe("runMemoryFlushIfNeeded", () => {
     });
 
     expect(entry?.sessionId).toBe("session-rotated");
-    expect(entry?.sessionFile).toBeUndefined();
+    expect(entry).not.toHaveProperty("sessionFile");
     expect(followupRun.run.sessionId).toBe("session-rotated");
     expect(followupRun.run.sessionFile).toBe("agent:main:main");
     expect(replyOperation.updateSessionId).toHaveBeenCalledWith("session-rotated");
