@@ -8,7 +8,10 @@ import { defaultRuntime } from "../../../runtime.js";
 import { retireSessionMcpRuntimeForSessionKey } from "../../agent-bundle-mcp-tools.js";
 import { removeInternalSessionEffectsSession } from "../../internal-session-effects.js";
 import type { SubagentAnnounceDeliveryResult } from "../announce/subagent-announce-dispatch.js";
-import { blockSubagentCompletionDelivery } from "../completion/subagent-completion-admission.store.js";
+import {
+  blockSubagentCompletionDelivery,
+  settleFailedYieldNotification,
+} from "../completion/subagent-completion-admission.store.js";
 import { ensureDeliveryState } from "./subagent-delivery-state.js";
 import { SUBAGENT_ENDED_REASON_KILLED } from "./subagent-lifecycle-events.js";
 import { shouldSuppressSubagentRecoverySessionEffects } from "./subagent-recovery-state.js";
@@ -80,6 +83,51 @@ const completeRequesterSettleWakeBatch = (
     return;
   }
   const requesterSessionKeys = new Set(entries.map(([, entry]) => entry.requesterSessionKey));
+  const only = entries[0];
+  if (
+    only &&
+    runIds.length === 1 &&
+    entries.length === 1 &&
+    outcome?.delivered === false &&
+    outcome.exhaustedProjectionWake &&
+    outcome.error &&
+    outcome.disposition !== "ambiguous" &&
+    only[1].execution.outcome?.status === "error"
+  ) {
+    const [runId, entry] = only;
+    const taskId = params.resolveSubagentTask(entry).task?.taskId;
+    if (
+      !taskId ||
+      !settleFailedYieldNotification({
+        subagent: entry,
+        taskId,
+        reason: outcome.error,
+        attempt: outcome.exhaustedProjectionWake,
+      })
+    ) {
+      throw new Error("Failed yield notification no longer eligible for settlement");
+    }
+    // Both records and the cleared wake were committed together. Avoid a
+    // second persistence pass that could put a stale dispatch back on disk.
+    const timer = context.getRequesterSettleWakeTimer(runId);
+    if (timer) {
+      clearTimeout(timer.timer);
+      context.deleteRequesterSettleWakeTimer(runId);
+    }
+    clearGatewayContextResolver(entry);
+    params.resumedRuns.delete(runId);
+    params.clearPendingLifecycleError(runId);
+    for (const [id, other] of params.runs) {
+      if (
+        id !== runId &&
+        other.requesterSettleWake &&
+        requesterSessionKeys.has(other.requesterSessionKey)
+      ) {
+        scheduleRequesterSettleWake(context, id, other);
+      }
+    }
+    return;
+  }
   const previousStates = entries.map(([, entry]) => ({
     delivery: structuredClone(entry.delivery),
     requesterSettleWake: structuredClone(entry.requesterSettleWake),

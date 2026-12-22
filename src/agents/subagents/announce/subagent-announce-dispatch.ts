@@ -35,6 +35,8 @@ export type SubagentAnnounceDeliveryResult = {
   enqueuedAt?: number;
   /** Direct completion that already sent the yielded requester's visible final. */
   requesterVisibleFinalDelivered?: true;
+  /** Last known no-turn projection rejection, never a transport exception. */
+  exhaustedProjectionWake?: number;
   reason?: SubagentAnnounceDeliveryFailureReason;
   error?: string;
   // Stops fallback delivery when ownership changed or another terminal result

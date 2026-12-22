@@ -296,7 +296,17 @@ export async function executePreparedReplyRun(state: PreparedReplyRunAdmission) 
       ? {
           text: userTurnTranscriptText,
           senderIsOwner: command.senderIsOwner,
-          ...(sourceTurnId ? { idempotencyKey: sourceTurnId } : {}),
+          // The scheduler creates one fresh session ID per isolated wake. A rebuilt
+          // recorder must reuse that wake's key without claiming a channel source.
+          ...(sourceTurnId
+            ? { idempotencyKey: sourceTurnId }
+            : isHeartbeat &&
+                (ctx.InternalTurnSource ?? sessionCtx.InternalTurnSource) === "heartbeat" &&
+                preparedSessionState.sessionEntry?.heartbeatIsolatedBaseSessionKey &&
+                preparedSessionState.sessionEntry.sessionId === preparedSessionState.sessionId &&
+                sessionKey === `${preparedSessionState.sessionEntry.heartbeatIsolatedBaseSessionKey}:heartbeat`
+              ? { idempotencyKey: `heartbeat:${preparedSessionState.sessionId}:user` }
+              : {}),
           ...(inputProvenance && !isHeartbeat ? { provenance: inputProvenance } : {}),
           ...(isHeartbeat
             ? { provenance: { kind: "internal_system" as const, sourceTool: "heartbeat" } }

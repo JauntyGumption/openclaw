@@ -3,7 +3,6 @@ import type { APIAllowedMentions } from "discord-api-types/v10";
 import { resolveAgentConfig, resolveHumanDelayConfig } from "openclaw/plugin-sdk/agent-runtime";
 import {
   dispatchChannelInboundTurn,
-  hasFinalInboundReplyDispatch,
   readAgentRunTerminalOutcome,
 } from "openclaw/plugin-sdk/channel-inbound";
 import {
@@ -30,6 +29,7 @@ import { chunkDiscordTextWithMode } from "../chunk.js";
 import { discordTextHasBroadcastMention } from "../mentions.js";
 import { editMessageDiscord } from "../send.messages.js";
 import type { DiscordMessageEdit } from "../send.types.js";
+import { describeDiscordFinal } from "./final-outcome.js";
 import { buildDiscordMessageProcessContext } from "./message-handler.context.js";
 import type { DiscordMessagePreflightContext } from "./message-handler.preflight.js";
 import { createDiscordMessageProgressRuntime } from "./message-handler.process-progress.js";
@@ -165,7 +165,6 @@ async function processDiscordMessageInner(
     turn,
     replyPlan,
     deliverTarget: initialDeliverTarget,
-    replyTarget,
     replyReference: sourceReplyReference,
   } = processContext;
   let deliverTarget = initialDeliverTarget;
@@ -722,14 +721,13 @@ async function processDiscordMessageInner(
     return;
   }
 
-  const finalDispatchResult = dispatchResult;
-  if (!finalDispatchResult || !hasFinalInboundReplyDispatch(finalDispatchResult)) {
-    return;
-  }
-  if (shouldLogVerbose()) {
-    const finalCount = finalDispatchResult.settledReceipt?.counts.final.delivered ?? 0;
-    logVerbose(
-      `discord: delivered ${finalCount} reply${finalCount === 1 ? "" : "ies"} to ${replyTarget}`,
-    );
+  const outcome = describeDiscordFinal(
+    dispatchResult?.settledReceipt?.counts.final,
+    dispatchResult?.queuedFinal,
+  );
+  if (outcome?.failed) {
+    runtime.error(danger(`discord: message=${message.id} ${outcome.text}`));
+  } else if (outcome && shouldLogVerbose()) {
+    logVerbose(`discord: message=${message.id} ${outcome.text}`);
   }
 }

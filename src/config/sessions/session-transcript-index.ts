@@ -7,6 +7,7 @@
 // marks the session dirty for its write or maintenance owner to rebuild from
 // the canonical visible-path resolver.
 import type { DatabaseSync } from "node:sqlite";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import type { ColumnType } from "kysely";
 import {
   executeSqliteQuerySync,
@@ -233,6 +234,116 @@ function deleteFtsRows(db: DatabaseSync, sessionId: string): void {
   );
 }
 
+// sessions_yield can append an empty abort and immediately rewind to the
+// tool result. Prove that exact suffix before removing one derived row.
+// No source event, identity or FTS row changes on this path.
+function rewindEmptyYieldAbort(
+  db: DatabaseSync,
+  sessionId: string,
+  state: SessionTranscriptProjectionState,
+  params: TranscriptIndexAppend,
+) {
+  const leaf = params.event;
+  if (
+    !isSessionTranscriptLeafControl(leaf) ||
+    leaf.appendMode !== undefined ||
+    leaf.appendParentId !== undefined ||
+    !params.eventId ||
+    leaf.id !== params.eventId ||
+    leaf.parentId !== state.leafEventId ||
+    !state.leafEventId ||
+    typeof leaf.targetId !== "string" ||
+    !leaf.targetId.trim() ||
+    leaf.targetId === state.leafEventId ||
+    leaf.id === leaf.targetId ||
+    leaf.id === leaf.parentId ||
+    state.activeEventCount < 2 ||
+    state.activeMessageCount < 2
+  ) {
+    return;
+  }
+  const sql = getIndexKysely(db);
+  function readTail(distance: number) {
+    const row = executeSqliteQueryTakeFirstSync(
+      db,
+      sql
+        .selectFrom("session_transcript_active_events as a")
+        .innerJoin("transcript_events as t", (join) =>
+          join.onRef("a.session_id", "=", "t.session_id").onRef("a.event_seq", "=", "t.seq"),
+        )
+        .select("t.event_json")
+        .where("a.session_id", "=", sessionId)
+        .where("a.active_position", "=", state.activeEventCount - distance)
+        .where("a.message_position", "=", state.activeMessageCount - distance)
+        .where("a.event_seq", "=", params.seq - distance)
+        .where("a.context_eligible", "=", 1)
+        .where((eb) => eb(eb.fn<number>("octet_length", ["t.event_json"]), "<=", 8192)),
+    );
+    if (!row) {
+      return;
+    }
+    try {
+      const event: unknown = JSON.parse(row.event_json);
+      if (
+        isRecord(event) &&
+        event.type === "message" &&
+        event.appendMode === undefined &&
+        isRecord(event.message) &&
+        parseSessionTranscriptTreeEntry(event)
+      ) {
+        return { event, message: event.message };
+      }
+    } catch {
+      // Leave malformed input to the canonical resolver.
+    }
+    return;
+  }
+  const abort = readTail(1);
+  if (
+    !abort ||
+    abort.event.id !== state.leafEventId ||
+    abort.event.parentId !== leaf.targetId ||
+    abort.message.role !== "assistant" ||
+    abort.message.stopReason !== "aborted" ||
+    !Array.isArray(abort.message.content) ||
+    abort.message.content.length !== 1 ||
+    !isRecord(abort.message.content[0]) ||
+    abort.message.content[0].type !== "text" ||
+    abort.message.content[0].text !== "" ||
+    extractTranscriptIndexEntry(abort.event, params.createdAt)
+  ) {
+    return;
+  }
+  const tool = readTail(2);
+  if (
+    !tool ||
+    tool.event.id !== leaf.targetId ||
+    tool.message.role !== "toolResult" ||
+    tool.message.toolName !== "sessions_yield"
+  ) {
+    return;
+  }
+  const result = executeSqliteQuerySync(
+    db,
+    sql
+      .deleteFrom("session_transcript_active_events")
+      .where("session_id", "=", sessionId)
+      .where("active_position", "=", state.activeEventCount - 1)
+      .where("event_seq", "=", state.indexedSeq),
+  );
+  if (result.numAffectedRows !== 1n) {
+    throw new Error("Lost verified yield tail inside transcript write");
+  }
+  return {
+    indexedSeq: params.seq,
+    leafEventId: leaf.targetId,
+    activeEventCount: state.activeEventCount - 1,
+    activeMessageCount: state.activeMessageCount - 1,
+    needsRebuild: false,
+    updatedAt: params.createdAt,
+  };
+}
+
 /**
  * In-transaction batch appender. Forward-indexes the event when it
  * unambiguously extends the active branch and marks the session for rebuild
@@ -275,6 +386,13 @@ export function createTranscriptIndexAppenderInTransaction(
       isSessionTranscriptLeafControl(params.event) ||
       isSessionTranscriptSideAppendEntry(params.event)
     ) {
+      const rewound = rewindEmptyYieldAbort(db, sessionId, watermark, params);
+      if (rewound) {
+        updateWatermark ??= createWatermarkWriter(db, sessionId, true);
+        updateWatermark(rewound);
+        watermark = rewound;
+        return false;
+      }
       // Leaf controls repoint the active branch and side appends attach off
       // the main chain; the visible path must be re-resolved rather than
       // guessed at append time.

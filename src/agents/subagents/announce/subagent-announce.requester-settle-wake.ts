@@ -547,7 +547,20 @@ export async function maybeWakeRequesterAfterAllChildrenSettled(params: {
         runIds: batchRunIds,
         state,
         completeBatch,
-        delivery: { ...delivery, error: lastError },
+        delivery: {
+          ...delivery,
+          error: lastError,
+          ...(!state.replayCount &&
+          !delivery.reason &&
+          !delivery.deliveredAt &&
+          !delivery.enqueuedAt &&
+          !delivery.requesterVisibleFinalDelivered &&
+          (delivery.path === "none" || delivery.path === "direct") &&
+          (!delivery.disposition || delivery.disposition === "retryable") &&
+          /^Session transcript projection is rebuilding: [\w-]+$/u.test(lastError)
+            ? { exhaustedProjectionWake: attemptCount }
+            : {}),
+        },
       });
       return false;
     }

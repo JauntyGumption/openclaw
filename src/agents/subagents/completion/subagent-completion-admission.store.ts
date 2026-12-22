@@ -166,6 +166,104 @@ export function settleSubagentCompletionDelivery(params: {
   );
 }
 
+// A failed child has no successful completion to block. Close only the
+// exhausted notification and preserve its original task and execution errors.
+export function settleFailedYieldNotification(params: {
+  subagent: SubagentRunRecord;
+  taskId: string;
+  attempt: number;
+  reason: string;
+  databaseOptions?: OpenClawStateDatabaseOptions;
+}): boolean {
+  const expected = params.subagent;
+  const prior = expected.requesterSettleWake;
+  if (
+    !prior ||
+    prior.status !== "dispatching" ||
+    !prior.requesterYieldBatch ||
+    prior.attemptCount !== params.attempt ||
+    prior.replayCount ||
+    prior.nextAttemptAt ||
+    prior.batchRunIds?.length !== 1 ||
+    prior.batchRunIds[0] !== expected.runId ||
+    expected.delivery?.status !== "pending" ||
+    expected.execution.outcome?.status !== "error"
+  ) {
+    return false;
+  }
+  return runOpenClawStateWriteTransaction(
+    (database) => {
+      const entry = readSubagentRun(database, expected.runId);
+      const task = readTaskRecord(database.db, params.taskId);
+      const wake = entry?.requesterSettleWake;
+      const delivery = entry?.delivery;
+      if (
+        !entry ||
+        !task ||
+        !wake ||
+        !delivery ||
+        entry.runId !== expected.runId ||
+        entry.generation !== expected.generation ||
+        entry.execution.lifecycleGeneration !== expected.execution.lifecycleGeneration ||
+        entry.requesterSessionKey !== expected.requesterSessionKey ||
+        entry.childSessionKey !== expected.childSessionKey ||
+        task.requesterSessionKey !== entry.requesterSessionKey ||
+        task.childSessionKey !== entry.childSessionKey ||
+        task.runtime !== "subagent" ||
+        task.status !== "failed" ||
+        task.deliveryStatus !== "pending" ||
+        task.runId !== (entry.taskRunId ?? entry.runId) ||
+        task.runId !== (expected.taskRunId ?? expected.runId) ||
+        entry.execution.status !== "terminal" ||
+        entry.execution.outcome?.status !== "error" ||
+        !entry.expectsCompletionMessage ||
+        entry.suppressCompletionDelivery ||
+        wake.rearmGeneration !== prior.rearmGeneration ||
+        wake.status !== "dispatching" ||
+        wake.attemptCount !== params.attempt ||
+        !wake.requesterYieldBatch ||
+        wake.replayCount ||
+        wake.nextAttemptAt ||
+        wake.batchRunIds?.length !== 1 ||
+        wake.batchRunIds[0] !== entry.runId ||
+        wake.retireAfterSettle ||
+        wake.afterRequesterYield !== prior.afterRequesterYield ||
+        delivery.status !== "pending" ||
+        delivery.generation !== expected.delivery?.generation ||
+        delivery.disposition !== "intentional_non_delivery" ||
+        delivery.lastError !== "completion_handoff_pending" ||
+        delivery.deliveredAt != null ||
+        delivery.announcedAt != null ||
+        delivery.enqueuedAt != null ||
+        delivery.steeringInjectedAt != null ||
+        delivery.queueId ||
+        delivery.steeringLeaseId ||
+        delivery.requesterVisibleFinal ||
+        delivery.payload
+      ) {
+        return false;
+      }
+      delivery.status = "failed";
+      delivery.lastError = params.reason;
+      delivery.nextAttemptAt = undefined;
+      entry.suppressCompletionDelivery = true;
+      entry.requesterSettleWake = undefined;
+      entry.wakeOnDescendantSettle = undefined;
+      task.deliveryStatus = "failed";
+      task.lastEventAt = Date.now();
+      task.cleanupAfter = Math.max(
+        task.cleanupAfter ?? 0,
+        task.lastEventAt + SUSPENDED_RETENTION_MS,
+      );
+      settleSubagentCompletionDelivery({ subagent: entry, task, databaseOptions: { database } });
+      deferSqlitePostCommitPublication(database.db, () => publishCommittedRecords(entry, task));
+      return true;
+    },
+    params.databaseOptions,
+    { operationLabel: "failed yield notification settlement" },
+  );
+}
+
 export function blockSubagentCompletionDelivery(params: {
   subagent: SubagentRunRecord;
   taskId: string;
