@@ -26,6 +26,7 @@ import {
   safeSetSubagentTaskDeliveryStatus,
 } from "./subagent-registry-lifecycle-delivery.js";
 import { subagentRuns } from "./subagent-registry-memory.js";
+import { captureWakeOwners } from "./subagent-registry-wake-owner.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 import { hasSubagentRunEnded } from "./subagent-run-liveness.js";
 
@@ -82,6 +83,42 @@ const completeRequesterSettleWakeBatch = (
   if (entries.length === 0) {
     return;
   }
+  // Finish the transport phase before attempting local ownership/retirement.
+  // Otherwise a rejected task update leaves a dispatching wake and every
+  // sweep can send the same synthetic user again after gateway dedupe expires.
+  if (
+    outcome &&
+    entries.some(
+      ([, entry]) =>
+        entry.requesterSettleWake?.status === "dispatching" &&
+        !entry.requesterSettleWake.settlement,
+    )
+  ) {
+    const { delivered, path, deliveredAt, reason, error, disposition, exhaustedProjectionWake } =
+      outcome;
+    for (const [, entry] of entries) {
+      const wake = entry.requesterSettleWake;
+      if (wake?.status === "dispatching" && !wake.settlement) {
+        wake.settlement = {
+          runId: entry.runId,
+          generation: entry.generation,
+          lifecycleGeneration: entry.execution.lifecycleGeneration,
+          deliveryGeneration: entry.delivery?.generation,
+          rearmGeneration: wake.rearmGeneration,
+          attemptCount: wake.attemptCount,
+          delivered,
+          path,
+          deliveredAt,
+          reason,
+          error,
+          disposition,
+          exhaustedProjectionWake,
+        };
+      }
+    }
+    // Keep the receipt in memory even if storage is momentarily unavailable.
+    params.persistOrThrow(...entries.map(([id]) => id));
+  }
   const requesterSessionKeys = new Set(entries.map(([, entry]) => entry.requesterSessionKey));
   const only = entries[0];
   if (
@@ -90,6 +127,7 @@ const completeRequesterSettleWakeBatch = (
     entries.length === 1 &&
     outcome?.delivered === false &&
     outcome.exhaustedProjectionWake &&
+    only[1].gatewayOwnsTask !== true &&
     outcome.error &&
     outcome.disposition !== "ambiguous" &&
     only[1].execution.outcome?.status === "error"
@@ -134,57 +172,90 @@ const completeRequesterSettleWakeBatch = (
     retireAfterRequesterTurn: entry.retireAfterRequesterTurn,
     suppressCompletionDelivery: entry.suppressCompletionDelivery,
   }));
+  const committedFailures = new Set<SubagentRunRecord>();
   const settledDeliveries: SubagentRunRecord[] = [];
-  for (const [runId, entry] of entries) {
-    if (
-      outcome &&
-      entry.expectsCompletionMessage === true &&
-      ["pending", "in_progress"].includes(entry.delivery?.status ?? "pending")
-    ) {
-      if (outcome.delivered) {
-        const delivery = ensureDeliveryState(entry);
-        const deliveredAt = outcome.deliveredAt ?? Date.now();
-        delivery.status = "delivered";
-        delivery.disposition = "delivered";
-        delivery.deliveredAt = deliveredAt;
-        delivery.announcedAt = deliveredAt;
-        delivery.lastError = undefined;
-        delivery.lastDropReason = undefined;
-      } else {
-        const error = outcome.error ?? outcome.reason ?? "requester settle wake failed";
-        if (
-          !blockSubagentCompletionDelivery({
-            subagent: entry,
-            taskId: params.resolveSubagentTask(entry).task?.taskId ?? "",
-            reason: error,
-            disposition: outcome.disposition,
-          })
-        ) {
-          throw new Error(`subagent completion owner changed before settlement: ${runId}`);
-        }
-      }
-      settledDeliveries.push(entry);
-    }
-    if (entry.requesterTurnRunId && entry.expectsCompletionMessage === true) {
-      entry.retireAfterRequesterTurn =
-        entry.retireAfterRequesterTurn === true ||
-        entry.requesterSettleWake?.retireAfterSettle === true
-          ? true
-          : undefined;
-      entry.requesterSettleWake = undefined;
-    } else if (entry.requesterSettleWake?.retireAfterSettle === true) {
-      params.runs.delete(runId);
-    } else {
-      entry.requesterSettleWake = undefined;
-    }
-  }
   try {
+    for (const [runId, entry] of entries) {
+      if (
+        outcome &&
+        entry.expectsCompletionMessage === true &&
+        ["pending", "in_progress"].includes(entry.delivery?.status ?? "pending")
+      ) {
+        if (outcome.delivered) {
+          const delivery = ensureDeliveryState(entry);
+          const deliveredAt = outcome.deliveredAt ?? Date.now();
+          delivery.status = "delivered";
+          delivery.disposition = "delivered";
+          delivery.deliveredAt = deliveredAt;
+          delivery.announcedAt = deliveredAt;
+          delivery.lastError = undefined;
+          delivery.lastDropReason = undefined;
+        } else {
+          const error = outcome.error ?? outcome.reason ?? "requester settle wake failed";
+          const task = params.resolveSubagentTask(entry);
+          // The gateway tracks socket launches separately. Their requester
+          // notification belongs to this registry row, never to the CLI task.
+          const delivery = entry.delivery;
+          if (
+            entry.gatewayOwnsTask === true &&
+            entry.taskRunId === runId &&
+            task.lookup === "available" &&
+            !task.task &&
+            entry.execution.status === "terminal" &&
+            hasSubagentRunEnded(entry) &&
+            entry.requesterSettleWake?.settlement?.delivered === false &&
+            entry.requesterSettleWake.batchRunIds?.includes(runId) &&
+            !entry.suppressCompletionDelivery &&
+            delivery?.status === "pending" &&
+            delivery.disposition === "intentional_non_delivery" &&
+            !delivery.queueId &&
+            !delivery.steeringLeaseId &&
+            delivery.steeringInjectedAt == null &&
+            delivery.enqueuedAt == null &&
+            delivery.deliveredAt == null &&
+            delivery.announcedAt == null &&
+            !delivery.requesterVisibleFinal &&
+            !delivery.payload
+          ) {
+            delivery.status = "failed";
+            delivery.lastError = error;
+            delivery.disposition = outcome.disposition ?? "permanent_failure";
+            delivery.nextAttemptAt = undefined;
+            entry.suppressCompletionDelivery = true;
+          } else if (
+            !blockSubagentCompletionDelivery({
+              subagent: entry,
+              taskId: task.task?.taskId ?? "",
+              reason: error,
+              disposition: outcome.disposition,
+            })
+          ) {
+            throw new Error(`subagent completion owner changed before settlement: ${runId}`);
+          } else {
+            committedFailures.add(entry);
+          }
+        }
+        settledDeliveries.push(entry);
+      }
+      if (entry.requesterTurnRunId && entry.expectsCompletionMessage === true) {
+        entry.retireAfterRequesterTurn =
+          entry.retireAfterRequesterTurn === true ||
+          entry.requesterSettleWake?.retireAfterSettle === true
+            ? true
+            : undefined;
+        entry.requesterSettleWake = undefined;
+      } else if (entry.requesterSettleWake?.retireAfterSettle === true) {
+        params.runs.delete(runId);
+      } else {
+        entry.requesterSettleWake = undefined;
+      }
+    }
     params.persistOrThrow(...entries.map(([runId]) => runId));
   } catch (error) {
     entries.forEach(([runId, entry], index) => {
       const previous = previousStates[index];
       params.runs.set(runId, entry);
-      if (outcome?.delivered !== false || !settledDeliveries.includes(entry)) {
+      if (!committedFailures.has(entry)) {
         entry.delivery = previous?.delivery;
         entry.suppressCompletionDelivery = previous?.suppressCompletionDelivery;
       }
@@ -365,19 +436,60 @@ export function scheduleRequesterSettleWake(
   // Wake turns outlive their spawning attempt; clear its owner before both
   // dispatch and chained re-arms so transcript writes acquire a fresh lock.
   runWithoutOwnedSessionTranscriptWrites(() => {
-    void runWithGatewayIndependentRootWorkContinuation(
-      () =>
-        params.maybeWakeRequesterAfterAllChildrenSettled({
-          requesterSessionKey,
-          requesterOrigin: entry.requesterOrigin,
-          settledEntry: entry,
-          transitionBatch: (runIds, state) =>
-            transitionRequesterSettleWakeBatch(context, runIds, state),
-          completeBatch: (runIds, rearmGeneration, outcome) =>
-            completeRequesterSettleWakeBatch(context, runIds, rearmGeneration, outcome),
-        }),
-      "subagents:lifecycle-wake",
-    )
+    void runWithGatewayIndependentRootWorkContinuation(async () => {
+      if (params.runs.get(runId) !== entry) {
+        return false;
+      }
+      const wake = entry.requesterSettleWake;
+      if (wake?.settlement) {
+        const ids = wake.batchRunIds;
+        if (!ids?.includes(runId)) {
+          throw new Error("Missing settlement batch identity");
+        }
+        const local = ids.filter((id) => {
+          const member = params.runs.get(id);
+          const receipt = member?.requesterSettleWake;
+          return (
+            member?.requesterSessionKey === requesterSessionKey &&
+            member.execution.status === "terminal" &&
+            receipt?.settlement?.runId === id &&
+            receipt.settlement.generation === member.generation &&
+            receipt.settlement.lifecycleGeneration === member.execution.lifecycleGeneration &&
+            receipt.settlement.deliveryGeneration === member.delivery?.generation &&
+            receipt.settlement.rearmGeneration === receipt.rearmGeneration &&
+            receipt.settlement.attemptCount === receipt.attemptCount &&
+            receipt.rearmGeneration === wake.rearmGeneration &&
+            receipt.attemptCount === wake.attemptCount &&
+            receipt.settlement.delivered === wake.settlement?.delivered &&
+            receipt.batchRunIds?.length === ids.length &&
+            receipt.batchRunIds.every((value, index) => value === ids[index])
+          );
+        });
+        if (!local.includes(runId)) {
+          throw new Error("Settlement no longer matches its owner");
+        }
+        completeRequesterSettleWakeBatch(context, local, wake.rearmGeneration, wake.settlement);
+        return false;
+      }
+      const owners = captureWakeOwners(
+        params.runs,
+        requesterSessionKey,
+        wake?.batchRunIds ?? [runId],
+      );
+      return params.maybeWakeRequesterAfterAllChildrenSettled({
+        requesterSessionKey,
+        requesterOrigin: entry.requesterOrigin,
+        settledEntry: entry,
+        transitionBatch: (runIds, state) => {
+          owners.include(runIds);
+          transitionRequesterSettleWakeBatch(context, runIds, state);
+        },
+        completeBatch: (runIds, rearmGeneration, outcome) => {
+          owners.assertCurrent(runIds);
+          completeRequesterSettleWakeBatch(context, runIds, rearmGeneration, outcome);
+        },
+      });
+    }, "subagents:lifecycle-wake")
       .catch((error: unknown) => {
         params.warn("requester settle wake failed", {
           error: buildSafeLifecycleErrorMeta(error),

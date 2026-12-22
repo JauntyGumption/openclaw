@@ -4864,6 +4864,92 @@ describe("requester settle wake trigger", () => {
     );
   });
 
+  it.each([true, false])(
+    "never sends the last wake again after local settlement fails, gateway owner=%s",
+    async (gateway) => {
+      const entry = createRunEntry({
+        endedAt: 4000,
+        outcome: { status: "ok" },
+        taskRunId: "run-1",
+        expectsCompletionMessage: true,
+        cleanupCompletedAt: 4001,
+        ...(gateway ? { gatewayOwnsTask: true as const } : {}),
+        delivery: {
+          status: "pending",
+          disposition: "intentional_non_delivery",
+          lastError: "completion_handoff_pending",
+        },
+        requesterSettleWake: {
+          status: "dispatching",
+          attemptCount: 3,
+          batchRunIds: ["run-1"],
+          requesterYieldBatch: true,
+          rearmGeneration: 1,
+        },
+      });
+      let durable = structuredClone(entry);
+      let fail = true;
+      const persistOrThrow = vi.fn(() => {
+        if (fail && !entry.requesterSettleWake) {
+          fail = false;
+          throw new Error("injected bookkeeping fault");
+        }
+        durable = structuredClone(entry);
+      });
+      const maybeWake = vi.fn<
+        LifecycleControllerParams["maybeWakeRequesterAfterAllChildrenSettled"]
+      >(async (params) => {
+        params.completeBatch(["run-1"], 1, {
+          delivered: false,
+          path: "direct",
+          reason: "visible_reply_missing",
+          error: "no visible reply",
+        });
+        return false;
+      });
+      const warn = vi.fn();
+      completionDeliveryMocks.blockSubagentCompletionDelivery.mockReturnValue(false);
+      try {
+        const controller = createLifecycleController({
+          entry,
+          maybeWakeRequesterAfterAllChildrenSettled: maybeWake,
+          persistOrThrow,
+          warn,
+        });
+        controller.resumeRequesterSettleWake(entry.runId, entry);
+        await waitForLifecycleState(() => expect(warn).toHaveBeenCalled());
+        expect(durable.requesterSettleWake).toMatchObject({
+          settlement: { delivered: false, reason: "visible_reply_missing" },
+        });
+        const restored = structuredClone(durable);
+        const restoredWarn = vi.fn();
+        const after = createLifecycleController({
+          entry: restored,
+          maybeWakeRequesterAfterAllChildrenSettled: maybeWake,
+          warn: restoredWarn,
+        });
+        after.resumeRequesterSettleWake(restored.runId, restored);
+        if (gateway) {
+          await waitForLifecycleState(() => expect(restored.requesterSettleWake).toBeUndefined());
+          expect(restored.delivery).toMatchObject({
+            status: "failed",
+            lastError: "no visible reply",
+          });
+          expect(restored.execution.outcome?.status).toBe("ok");
+          expect(completionDeliveryMocks.blockSubagentCompletionDelivery).not.toHaveBeenCalled();
+        } else {
+          await waitForLifecycleState(() => expect(restoredWarn).toHaveBeenCalled());
+          expect(restored.delivery?.status).toBe("pending");
+          expect(restored.requesterSettleWake).toBeDefined();
+        }
+        expect(maybeWake).toHaveBeenCalledTimes(1);
+        expect(hasDeliveredTaskStatusUpdate(entry.runId)).toBe(false);
+      } finally {
+        completionDeliveryMocks.blockSubagentCompletionDelivery.mockReset();
+      }
+    },
+  );
+
   it("marks yielded intentional non-delivery blocked after requester-settle exhaustion", async () => {
     const entry = createRunEntry({
       endedAt: 4_000,

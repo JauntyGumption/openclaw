@@ -312,7 +312,12 @@ export async function maybeWakeRequesterAfterAllChildrenSettled(params: {
       currentSettledEntry,
     );
   }
-  if (settledBatch.length === 0) {
+  // A sibling sweep must not admit transport for a wave already owned by
+  // local settlement, including a partially restored wave.
+  if (
+    settledBatch.length === 0 ||
+    settledBatch.some((row) => row.requesterSettleWake?.settlement)
+  ) {
     return false;
   }
 
@@ -479,6 +484,19 @@ export async function maybeWakeRequesterAfterAllChildrenSettled(params: {
         signal: params.signal,
         resolveGatewayContext: getSharedGatewayContextResolver(settledBatch),
       });
+      // The direct transport also returns timeouts as retryable results.
+      // Admission may have succeeded. Reuse the same key and bounded replay policy.
+      if (
+        !delivery.delivered &&
+        delivery.disposition === "retryable" &&
+        delivery.path === "direct" &&
+        !delivery.enqueuedAt &&
+        !delivery.deliveredAt &&
+        !delivery.reason &&
+        /^gateway timeout\b/i.test(delivery.error ?? "")
+      ) {
+        throw new Error(delivery.error);
+      }
     } catch (error) {
       // A transport exception can arrive after gateway admission. Replay the
       // same persisted idempotency key; only a known no-turn result may rotate it.
@@ -493,7 +511,7 @@ export async function maybeWakeRequesterAfterAllChildrenSettled(params: {
           runIds: batchRunIds,
           state,
           completeBatch,
-          delivery: { delivered: false, path: "none", error: lastError },
+          delivery: { delivered: false, path: "none", error: lastError, disposition: "ambiguous" },
         });
         return false;
       }

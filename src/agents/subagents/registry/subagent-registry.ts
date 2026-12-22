@@ -247,7 +247,7 @@ export function resumeSubagentRun(runId: string) {
   if (
     entry.requesterSettleWake &&
     typeof entry.execution.endedAt === "number" &&
-    !yieldedWakeWaitingForDelivery
+    (entry.requesterSettleWake.settlement || !yieldedWakeWaitingForDelivery)
   ) {
     resumeRequesterSettleWake(runId, entry);
     return;

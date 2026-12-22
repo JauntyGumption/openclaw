@@ -11,8 +11,9 @@ const deliverSpy = vi.fn(
   ): Promise<{
     delivered: boolean;
     path: string;
-    disposition?: "ambiguous" | "permanent_failure" | "intentional_non_delivery";
+    disposition?: "retryable" | "ambiguous" | "permanent_failure" | "intentional_non_delivery";
     reason?: string;
+    error?: string;
   }> => ({
     delivered: true,
     path: "direct",
@@ -724,40 +725,50 @@ describe("maybeWakeRequesterAfterAllChildrenSettled", () => {
     }
   });
 
-  it("replays an ambiguous transport failure with the same idempotency key", async () => {
-    const firstChild = makeSettledChild({ runId: "run-a" });
-    const secondChild = makeSettledChild({ runId: "run-b" });
-    const children = [firstChild, secondChild];
-    registryRuntimeMock.listSubagentRunsForRequester.mockReturnValue(children);
-    deliverSpy.mockRejectedValueOnce(new Error("connection lost after admission"));
+  it.each(["thrown", "gateway timeout"])(
+    "replays an ambiguous transport failure with the same idempotency key: %s",
+    async (kind) => {
+      const children = ["run-a", "run-b"].map((runId) => makeSettledChild({ runId }));
+      const [firstChild, secondChild] = children;
+      const request = wakeParams({ settledEntry: secondChild });
+      registryRuntimeMock.listSubagentRunsForRequester.mockReturnValue(children);
+      const lastError =
+        kind === "thrown" ? "connection lost after admission" : "gateway timeout after 120000ms";
+      if (kind === "thrown") {
+        deliverSpy.mockRejectedValueOnce(new Error(lastError));
+      } else {
+        deliverSpy.mockResolvedValueOnce({
+          delivered: false,
+          path: "direct",
+          disposition: "retryable",
+          error: lastError,
+        });
+      }
 
-    vi.useFakeTimers();
-    vi.setSystemTime(0);
-    try {
-      expect(
-        await maybeWakeRequesterAfterAllChildrenSettled(wakeParams({ settledEntry: secondChild })),
-      ).toBe(false);
-      expect(firstChild.requesterSettleWake).toMatchObject({
-        status: "dispatching",
-        attemptCount: 1,
-        replayCount: 1,
-        nextAttemptAt: 30_000,
-        lastError: "connection lost after admission",
-      });
+      vi.useFakeTimers();
+      vi.setSystemTime(0);
+      try {
+        expect(await maybeWakeRequesterAfterAllChildrenSettled(request)).toBe(false);
+        expect(firstChild?.requesterSettleWake).toMatchObject({
+          status: "dispatching",
+          attemptCount: 1,
+          replayCount: 1,
+          nextAttemptAt: 30_000,
+          lastError,
+        });
 
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(
-        await maybeWakeRequesterAfterAllChildrenSettled(wakeParams({ settledEntry: secondChild })),
-      ).toBe(true);
-      expect(deliverSpy).toHaveBeenCalledTimes(2);
-      expect(deliverSpy.mock.calls.map(([arg]) => arg.directIdempotencyKey)).toEqual([
-        requesterSettleKey("run-a,run-b"),
-        requesterSettleKey("run-a,run-b"),
-      ]);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(await maybeWakeRequesterAfterAllChildrenSettled(request)).toBe(true);
+        expect(deliverSpy).toHaveBeenCalledTimes(2);
+        expect(deliverSpy.mock.calls.map(([arg]) => arg.directIdempotencyKey)).toEqual([
+          requesterSettleKey("run-a,run-b"),
+          requesterSettleKey("run-a,run-b"),
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("defers a retry when the requester spawned another active descendant", async () => {
     const firstChild = makeSettledChild({ runId: "run-a" });

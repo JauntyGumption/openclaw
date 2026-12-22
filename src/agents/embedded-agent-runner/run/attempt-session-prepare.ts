@@ -12,7 +12,6 @@ import { getGlobalHookRunner } from "../../../plugins/hook-runner-global.js";
 import type { PluginMetadataSnapshot } from "../../../plugins/plugin-metadata-snapshot.types.js";
 import { isMainSessionRestartRecoveryInputProvenance } from "../../../sessions/input-provenance.js";
 import type { NestedToolActivity } from "../../../sessions/nested-tool-activity.js";
-import type { PersistedUserTurnMessage } from "../../../sessions/user-turn-transcript.js";
 import { createPreparedEmbeddedAgentSettingsManager } from "../../agent-project-settings.js";
 import {
   applyAgentAutoCompactionGuard,
@@ -44,6 +43,11 @@ import { createEmbeddedAgentResourceLoader } from "../resource-loader.js";
 import { applySystemPromptToSession } from "../system-prompt.js";
 import { prepareEmbeddedAttemptClientTools } from "./attempt-client-tools.js";
 import type { AttemptContextEngine } from "./attempt-context-engine-helpers.js";
+import {
+  protectDiscordForeground,
+  distinctDm,
+  projectDiscordTurns,
+} from "./attempt-discord-boundary.js";
 import { resolveAttemptTranscriptPolicy } from "./attempt-history.js";
 import { normalizeMessagesForLlmBoundary } from "./attempt-llm-boundary.js";
 import {
@@ -376,74 +380,6 @@ type LlmBoundaryOptions = NonNullable<Parameters<typeof normalizeMessagesForLlmB
 
 type CurrentUserTimestampOverride = NonNullable<LlmBoundaryOptions["currentUserTimestampOverride"]>;
 
-// Only correlate separately admitted owner DMs. Text equality is not identity.
-function discordSource(message: AgentMessage | undefined, sessionKey: string | undefined) {
-  if (message?.role !== "user") return;
-  const row = message as PersistedUserTurnMessage;
-  const meta = row.__openclaw;
-  const transport = meta?.transport as Record<string, unknown> | undefined;
-  const peer = /^agent:[^:]+:discord:direct:(\d+)$/.exec(sessionKey ?? "")?.[1];
-  if (
-    !peer ||
-    meta?.senderIsOwner !== true ||
-    meta.senderId !== peer ||
-    transport?.channel !== "discord" ||
-    typeof transport.messageId !== "string" ||
-    !transport.messageId ||
-    typeof transport.conversationRef !== "string" ||
-    !transport.conversationRef ||
-    !row.idempotencyKey?.startsWith("channel-user:") ||
-    row.display === false ||
-    row.provenance ||
-    meta.steerTargetRunId
-  )
-    return;
-  return { key: row.idempotencyKey, id: transport.messageId, ref: transport.conversationRef };
-}
-
-function distinctDm(a: ReturnType<typeof discordSource>, b: ReturnType<typeof discordSource>) {
-  return !!a && !!b && a.ref === b.ref && a.id !== b.id && a.key !== b.key;
-}
-
-// Project after timestamp, sender and media handling. Retain both originals for
-// interruption, retry and subsequent history. Never infer a pairing from prose.
-function projectDiscordTurns(
-  messages: AgentMessage[],
-  original: AgentMessage[],
-  sessionKey: string,
-  contexts: LlmBoundaryOptions["userTranscriptContexts"],
-) {
-  const sources = new Map(contexts?.map((c) => [c.runtimeMessage, c.transcriptMessage]));
-  const users = original.filter((m) => m.role === "user");
-  let i = 0;
-  const out: AgentMessage[] = [];
-  let previous: ReturnType<typeof discordSource>;
-  for (const message of messages) {
-    const raw = message.role === "user" ? users[i++] : undefined;
-    const source = raw && discordSource(sources.get(raw) ?? raw, sessionKey);
-    const tail = out.at(-1);
-    if (message.role === "user" && tail?.role === "user" && distinctDm(previous, source)) {
-      const left = tail.content;
-      const right = message.content;
-      out[out.length - 1] = {
-        ...message,
-        content:
-          typeof left === "string" && typeof right === "string"
-            ? left + "\n\n" + right
-            : [
-                ...(typeof left === "string" ? [{ type: "text" as const, text: left }] : left),
-                { type: "text", text: "\n\n" },
-                ...(typeof right === "string" ? [{ type: "text" as const, text: right }] : right),
-              ],
-      };
-    } else {
-      out.push(message);
-    }
-    previous = source;
-  }
-  return out;
-}
-
 export async function prepareEmbeddedAttemptSessionBoundary(input: {
   abortSignal?: AbortSignal;
   activeSession: Pick<AgentSession, "agent">;
@@ -479,6 +415,7 @@ export async function prepareEmbeddedAttemptSessionBoundary(input: {
           prompt: attempt.prompt,
           trigger: attempt.trigger,
         });
+  protectDiscordForeground(attempt, orphanRepairCandidate?.messageEntry.message, input.abortSignal);
   // Admission can persist the turn before prompt preparation intentionally omits it.
   // Prefer the recorder-owned row so orphan repair cannot detach the canonical leaf.
   const currentUserTurnMessage =
@@ -495,8 +432,9 @@ export async function prepareEmbeddedAttemptSessionBoundary(input: {
     attempt.trigger === "user" &&
     !attempt.inputProvenance &&
     distinctDm(
-      discordSource(orphanRepairCandidate?.messageEntry.message, attempt.sessionKey),
-      discordSource(currentUserTurnMessage, attempt.sessionKey),
+      orphanRepairCandidate?.messageEntry.message,
+      currentUserTurnMessage,
+      attempt.sessionKey,
     );
   const orphanRepair =
     reconciledCurrentUser || keepDiscordSources ? undefined : orphanRepairCandidate;

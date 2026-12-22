@@ -127,6 +127,9 @@ export class SubagentLaunchManager extends SubagentRecoveryManager {
     const entry: SubagentRunRecord = normalizeSubagentRunState({
       runId,
       taskRunId: runId,
+      ...(registerParams.taskRowOwnership === "gateway_best_effort"
+        ? { gatewayOwnsTask: true as const }
+        : {}),
       ...(requesterTurnRunId ? { requesterTurnRunId } : {}),
       childSessionKey,
       controllerSessionKey,

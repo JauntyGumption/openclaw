@@ -3,6 +3,7 @@ import type { SubagentEndReason } from "../../../context-engine/types.js";
 import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
 import type { AgentRunTerminalReplySnapshot } from "../../agent-run-terminal-reply.js";
 import type { AgentRunSessionTarget } from "../../run-session-target.js";
+import type { SubagentAnnounceDeliveryResult } from "../announce/subagent-announce-dispatch.js";
 import type { SubagentRunOutcome } from "../announce/subagent-announce-output.js";
 import type { SubagentLaunchAuthorization } from "../spawn/subagent-launch-authorization.js";
 import type { SpawnSubagentMode } from "../spawn/subagent-spawn.types.js";
@@ -197,6 +198,24 @@ export type RequesterSettleWakeState = {
   /** Number of times this batch has been deferred due to unsettled descendants. */
   deferralCount?: number;
   lastError?: string | null;
+  /** A known final outcome permits local bookkeeping only, including after restart. */
+  settlement?: Pick<
+    SubagentAnnounceDeliveryResult,
+    | "delivered"
+    | "path"
+    | "deliveredAt"
+    | "reason"
+    | "error"
+    | "disposition"
+    | "exhaustedProjectionWake"
+  > & {
+    runId: string;
+    generation?: number;
+    lifecycleGeneration?: string;
+    deliveryGeneration?: number;
+    rearmGeneration?: number;
+    attemptCount: number;
+  };
   /** Cleanup wanted to retire this row; defer deletion until the outbox resolves. */
   retireAfterSettle?: boolean;
 };
@@ -221,6 +240,8 @@ type SubagentKillIntent = {
 
 export type SubagentRunRecord = {
   runId: string;
+  /** Out-of-process registration left task tracking to the gateway. Never inferred from a missing task. */
+  gatewayOwnsTask?: true;
   /** Detached task owner; steer/restart changes runId but continues the same task. */
   taskRunId?: string;
   /** Exact requester attempt for cancellation, independent of completion messaging. */

@@ -53,7 +53,7 @@ function createSessionManager(
 }
 
 async function withPersistedOrphanBoundary(
-  options: { parent: boolean; metadata: boolean },
+  options: { parent: boolean; metadata: boolean; discord?: boolean },
   run: (fixture: {
     input: Parameters<typeof prepareEmbeddedAttemptSessionBoundary>[0];
     manager: SessionManager;
@@ -65,7 +65,9 @@ async function withPersistedOrphanBoundary(
     const target = {
       agentId: "main",
       sessionId: "orphan-projection",
-      sessionKey: "agent:main:orphan-projection",
+      sessionKey: options.discord
+        ? "agent:main:discord:direct:456"
+        : "agent:main:orphan-projection",
       storePath: path.join(state.sessionsDir(), "sessions.json"),
     };
     await upsertSessionEntryCore(target, { sessionId: target.sessionId, updatedAt: 1 });
@@ -73,7 +75,25 @@ async function withPersistedOrphanBoundary(
     if (options.parent) {
       seed.appendModelChange("openai", "gpt-5.5");
     }
-    const orphanId = seed.appendMessage({ role: "user", content: "orphan wake", timestamp: 1 });
+    const orphanId = seed.appendMessage({
+      role: "user",
+      content: "orphan wake",
+      timestamp: 1,
+      ...(options.discord
+        ? {
+            idempotencyKey: "channel-user:v1:owner:123",
+            __openclaw: {
+              senderIsOwner: true,
+              senderId: "456",
+              transport: {
+                channel: "discord",
+                messageId: "123",
+                conversationRef: "discord:user:456",
+              },
+            },
+          }
+        : {}),
+    });
     if (options.metadata) {
       seed.appendThinkingLevelChange("low");
       seed.appendModelChange("openai", "gpt-5.5");
@@ -102,6 +122,36 @@ async function withPersistedOrphanBoundary(
 }
 
 describe("prepareEmbeddedAttemptSessionBoundary", () => {
+  it.each([true, false])(
+    "keeps an owner DM out of an inter-session completion, metadata=%s",
+    async (metadata) => {
+      await withPersistedOrphanBoundary(
+        { parent: true, metadata, discord: true },
+        async ({ input, target, manager, orphanId }) => {
+          const before = loadTranscriptEventsSync(target);
+          const leaf = manager.getLeafId();
+          input.attempt.sessionKey = target.sessionKey;
+          input.attempt.inputProvenance = {
+            kind: "inter_session",
+            sourceTool: "subagent_announce",
+            sourceChannel: "webchat",
+            sourceSessionKey: "agent:main:subagent:example",
+          };
+          const invalidated = vi.fn();
+          input.attempt.onUserMessagePersistenceInvalidated = invalidated;
+          await expect(prepareEmbeddedAttemptSessionBoundary(input)).rejects.toMatchObject({
+            name: "AgentHarnessPreflightError",
+            message: expect.stringContaining("foreground"),
+          });
+          expect(manager.getLeafId()).toBe(leaf);
+          expect(manager.getBranch().findLast((e) => e.type === "message")?.id).toBe(orphanId);
+          expect(loadTranscriptEventsSync(target)).toEqual(before);
+          expect(invalidated).not.toHaveBeenCalled();
+        },
+      );
+    },
+  );
+
   it.each([
     { parent: true, metadata: true },
     { parent: true, metadata: false },
