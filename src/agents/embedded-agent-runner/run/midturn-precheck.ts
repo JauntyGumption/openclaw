@@ -1,6 +1,7 @@
 /**
  * Signals mid-turn prechecks that require preemptive compaction routing.
  */
+import { MID_TURN_PRECHECK_ERROR_MESSAGE } from "../../../shared/midturn-precheck-marker.js";
 import type { PreemptiveCompactionRoute } from "./preemptive-compaction.types.js";
 
 /**
@@ -16,9 +17,7 @@ export type MidTurnPrecheckRequest = {
   effectiveReserveTokens: number;
 };
 
-/** Stable message used to identify synthetic mid-turn overflow errors in session cleanup. */
-export const MID_TURN_PRECHECK_ERROR_MESSAGE =
-  "Context overflow: prompt too large for the model (mid-turn precheck).";
+export { MID_TURN_PRECHECK_ERROR_MESSAGE };
 
 /**
  * Internal control-flow signal thrown after a tool result makes the next prompt

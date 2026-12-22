@@ -15,6 +15,7 @@ import {
   getNodeSqliteKysely,
   prepareSqliteQuerySync,
 } from "../../infra/kysely-sync.js";
+import { MID_TURN_PRECHECK_ERROR_MESSAGE } from "../../shared/midturn-precheck-marker.js";
 import type { DB as OpenClawAgentKyselyDatabase } from "../../state/openclaw-agent-db.generated.js";
 import {
   visitSessionTranscriptProjection,
@@ -234,10 +235,10 @@ function deleteFtsRows(db: DatabaseSync, sessionId: string): void {
   );
 }
 
-// sessions_yield can append an empty abort and immediately rewind to the
-// tool result. Prove that exact suffix before removing one derived row.
-// No source event, identity or FTS row changes on this path.
-function rewindEmptyYieldAbort(
+// Both sessions_yield and mid-turn precheck cleanup can rewind a single
+// empty assistant message to its preceding tool result. Verify the exact
+// suffix before dropping one derived row. Source, identities and FTS stay intact.
+function rewindEmptyAssistantTail(
   db: DatabaseSync,
   sessionId: string,
   state: SessionTranscriptProjectionState,
@@ -296,31 +297,44 @@ function rewindEmptyYieldAbort(
     } catch {
       // Leave malformed input to the canonical resolver.
     }
+    return undefined;
+  }
+  const tail = readTail(1);
+  if (
+    !tail ||
+    tail.event.id !== state.leafEventId ||
+    tail.event.parentId !== leaf.targetId ||
+    tail.message.role !== "assistant" ||
+    !Array.isArray(tail.message.content) ||
+    tail.message.content.length !== 1 ||
+    !isRecord(tail.message.content[0]) ||
+    tail.message.content[0].type !== "text" ||
+    tail.message.content[0].text !== "" ||
+    extractTranscriptIndexEntry(tail.event, params.createdAt)
+  ) {
     return;
   }
-  const abort = readTail(1);
-  if (
-    !abort ||
-    abort.event.id !== state.leafEventId ||
-    abort.event.parentId !== leaf.targetId ||
-    abort.message.role !== "assistant" ||
-    abort.message.stopReason !== "aborted" ||
-    !Array.isArray(abort.message.content) ||
-    abort.message.content.length !== 1 ||
-    !isRecord(abort.message.content[0]) ||
-    abort.message.content[0].type !== "text" ||
-    abort.message.content[0].text !== "" ||
-    extractTranscriptIndexEntry(abort.event, params.createdAt)
-  ) {
+  const precheck =
+    tail.message.stopReason === "error" &&
+    tail.message.errorMessage === MID_TURN_PRECHECK_ERROR_MESSAGE &&
+    tail.event.appendParentId === undefined &&
+    Object.keys(tail.message.content[0]).length === 2;
+  if (!precheck && tail.message.stopReason !== "aborted") {
     return;
   }
   const tool = readTail(2);
-  if (
-    !tool ||
-    tool.event.id !== leaf.targetId ||
-    tool.message.role !== "toolResult" ||
-    tool.message.toolName !== "sessions_yield"
-  ) {
+  if (!tool || tool.event.id !== leaf.targetId || tool.message.role !== "toolResult") {
+    return;
+  }
+  if (precheck) {
+    if (
+      tool.event.appendParentId !== undefined ||
+      typeof tool.message.toolName !== "string" ||
+      !tool.message.toolName.trim()
+    ) {
+      return;
+    }
+  } else if (tool.message.toolName !== "sessions_yield") {
     return;
   }
   const result = executeSqliteQuerySync(
@@ -332,7 +346,11 @@ function rewindEmptyYieldAbort(
       .where("event_seq", "=", state.indexedSeq),
   );
   if (result.numAffectedRows !== 1n) {
-    throw new Error("Lost verified yield tail inside transcript write");
+    throw new Error(
+      precheck
+        ? "Lost verified precheck tail inside transcript write"
+        : "Lost verified yield tail inside transcript write",
+    );
   }
   return {
     indexedSeq: params.seq,
@@ -386,7 +404,7 @@ export function createTranscriptIndexAppenderInTransaction(
       isSessionTranscriptLeafControl(params.event) ||
       isSessionTranscriptSideAppendEntry(params.event)
     ) {
-      const rewound = rewindEmptyYieldAbort(db, sessionId, watermark, params);
+      const rewound = rewindEmptyAssistantTail(db, sessionId, watermark, params);
       if (rewound) {
         updateWatermark ??= createWatermarkWriter(db, sessionId, true);
         updateWatermark(rewound);
