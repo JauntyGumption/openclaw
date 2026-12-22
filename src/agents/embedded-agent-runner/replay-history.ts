@@ -66,6 +66,7 @@ import {
   type UsageLike,
 } from "../usage.js";
 import { isZeroUsageEmptyStopAssistantTurn } from "./empty-assistant-turn.js";
+import { memoryEditReceipts } from "./memory-edit-receipts.js";
 import {
   dropReasoningFromHistory,
   dropThinkingBlocks,
@@ -311,10 +312,22 @@ function isBareDeliveryMirrorDuplicate(out: AgentMessage[], next: AssistantRepla
   );
 }
 
-export function normalizeAssistantReplayContent(messages: AgentMessage[]): AgentMessage[] {
+export function normalizeAssistantReplayContent(
+  messages: AgentMessage[],
+  memoryReceipts?: ReadonlyMap<number, AgentMessage | null>,
+): AgentMessage[] {
   let touched = false;
   const out: AgentMessage[] = [];
-  for (const message of messages) {
+  let index = 0;
+  for (const original of messages) {
+    const replacement = memoryReceipts?.get(index++);
+    if (replacement !== undefined) {
+      touched = true;
+    }
+    if (replacement === null) {
+      continue;
+    }
+    const message = replacement ?? original;
     if (message?.role === "user") {
       const sanitizedUserMessage = sanitizeUserReplayContent(message);
       if (sanitizedUserMessage) {
@@ -760,6 +773,7 @@ function assertOpenAIResponsesToolUseResultInvariant(messages: AgentMessage[]): 
  */
 export async function sanitizeSessionHistory(params: {
   messages: AgentMessage[];
+  preserveMemoryEditEvidence?: boolean;
   modelApi?: string | null;
   modelId?: string;
   provider?: string;
@@ -814,7 +828,10 @@ export async function sanitizeSessionHistory(params: {
   const latestModelSwitchTimestamp = modelChanged
     ? currentSnapshot?.timestamp
     : snapshotState.latestSwitchTimestamp;
-  const normalizedAssistantReplay = normalizeAssistantReplayContent(withInterSessionMarkers);
+  const normalizedAssistantReplay = normalizeAssistantReplayContent(
+    withInterSessionMarkers,
+    params.preserveMemoryEditEvidence ? memoryEditReceipts(withInterSessionMarkers) : undefined,
+  );
   const sanitizedImages = await sanitizeSessionMessagesImages(
     normalizedAssistantReplay,
     "session:history",

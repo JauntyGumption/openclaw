@@ -110,6 +110,18 @@ Implementation: `sanitizeToolUseResultPairing` in
 
 ---
 
+## Restricted memory flushes
+
+When the memory flush allows read and append-only write but excludes edit,
+the runner can show up to eight compact historical edit receipts from the last
+64 messages since the latest compaction summary. A receipt requires an edit
+call and a matching result in the same run and adjacent result group. Its
+reference comes from the recorded run and call IDs. It contains no path,
+arguments or diff. A confirmed change describes the earlier operation only.
+Missing evidence leaves the outcome unknown. Tool permissions stay unchanged.
+
+---
+
 ## Global rule: incomplete or silent reasoning-only turns
 
 Assistant turns are omitted from the in-memory replay copy when they contain

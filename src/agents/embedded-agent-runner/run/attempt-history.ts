@@ -466,6 +466,13 @@ export async function prepareEmbeddedAttemptHistory(input: {
       modelId: attempt.modelId,
       provider: attempt.provider,
       allowedToolNames: input.replayAllowedToolNames,
+      preserveMemoryEditEvidence:
+        attempt.trigger === "memory" &&
+        Boolean(attempt.memoryFlushWritePath) &&
+        input.replayAllowedToolNames.has("read") &&
+        input.replayAllowedToolNames.has("write") &&
+        !input.replayAllowedToolNames.has("edit") &&
+        input.transcriptPolicy.repairToolUseResultPairing,
       config: attempt.config,
       workspaceDir: input.effectiveWorkspace,
       env: process.env,
