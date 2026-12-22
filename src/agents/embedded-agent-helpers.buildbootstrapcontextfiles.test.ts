@@ -114,7 +114,7 @@ describe("buildBootstrapContextFiles", () => {
     expect(result?.content).toContain("[...truncated, read USER.md for full content...]");
     expect(result?.content.length).toBeLessThanOrEqual(maxChars);
   });
-  it("gives USER.md its own small bootstrap budget", () => {
+  it("applies the standard bootstrap budget to USER.md alongside MEMORY.md", () => {
     const files = [
       makeFile({
         name: "USER.md",
@@ -129,9 +129,24 @@ describe("buildBootstrapContextFiles", () => {
     ];
     const result = buildBootstrapContextFiles(files);
 
-    expect(result[0]?.content.length).toBeLessThanOrEqual(4_000);
-    expect(result[0]?.content).toContain("read USER.md for full content");
+    expect(result[0]?.content).toBe("u".repeat(10_000));
     expect(result[1]?.content).toBe("m".repeat(10_000));
+  });
+  it("retains the profile middle unless a configured limit applies", () => {
+    const content = "a".repeat(3500) + "[marker]" + "b".repeat(2673);
+    const files = [makeFile({ name: "USER.md", path: "/tmp/USER.md", content })];
+    for (const maxChars of [content.length, 8000, 20000]) {
+      const warnings: string[] = [];
+      const [full] = buildBootstrapContextFiles(files, { maxChars, warn: (m) => warnings.push(m) });
+      expect(full?.content).toBe(content);
+      expect(warnings).toStrictEqual([]);
+    }
+    for (const opts of [{ maxChars: 3500 }, { maxChars: 4200 }, { totalMaxChars: 4200 }]) {
+      const [short] = buildBootstrapContextFiles(files, opts);
+      expect(short?.content.length).toBeLessThanOrEqual(opts.maxChars ?? opts.totalMaxChars);
+      expect(short?.content).toContain("read USER.md for full content");
+      expect(short?.content).not.toContain("[marker]");
+    }
   });
   it("keeps policy digest lines from oversized AGENTS.md middle content", () => {
     // AGENTS.md truncation keeps scoped-policy signals from the middle so model
@@ -202,8 +217,8 @@ describe("buildBootstrapContextFiles", () => {
     const totalChars = result.reduce((sum, entry) => sum + entry.content.length, 0);
     expect(totalChars).toBeLessThanOrEqual(EXPECTED_DEFAULT_BOOTSTRAP_TOTAL_MAX_CHARS);
     expect(result).toHaveLength(3);
-    expect(result[2]?.content.length).toBeLessThanOrEqual(4_000);
-    expect(result[2]?.content).toContain("read USER.md for full content");
+    expect(result[2]?.content).toBe("c".repeat(10_000));
+    expect(totalChars).toBe(30_000);
   });
 
   it("caps total injected bootstrap characters when totalMaxChars is configured", () => {

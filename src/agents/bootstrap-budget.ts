@@ -20,7 +20,6 @@ import type { EmbeddedContextFile } from "./embedded-agent-helpers.js";
 import {
   resolveBootstrapMaxChars,
   resolveBootstrapTotalMaxChars,
-  USER_BOOTSTRAP_MAX_CHARS,
 } from "./embedded-agent-helpers/bootstrap.js";
 import type { WorkspaceBootstrapFile } from "./workspace.js";
 
@@ -41,12 +40,6 @@ function normalizePositiveLimit(value: number): number {
     return 1;
   }
   return Math.floor(value);
-}
-
-function effectiveBootstrapFileLimit(name: string, bootstrapMaxChars: number): number {
-  return name.toLowerCase() === "user.md"
-    ? Math.min(bootstrapMaxChars, USER_BOOTSTRAP_MAX_CHARS)
-    : bootstrapMaxChars;
 }
 
 /** Restores prompt-warning dedupe state from a previous bootstrap report. */
@@ -143,7 +136,7 @@ export function analyzeBootstrapBudget(params: {
   const totalNearLimit = injectedChars >= Math.ceil(bootstrapTotalMaxChars * nearLimitRatio);
   let remainingTotalChars = bootstrapTotalMaxChars;
   const files = params.files.map((file) => {
-    const effectiveFileLimit = effectiveBootstrapFileLimit(file.name, bootstrapMaxChars);
+    const effectiveFileLimit = bootstrapMaxChars;
     const availableTotalChars = remainingTotalChars;
     remainingTotalChars = Math.max(0, remainingTotalChars - file.injectedChars);
     if (file.missing) {

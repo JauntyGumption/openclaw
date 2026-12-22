@@ -171,28 +171,25 @@ describe("analyzeBootstrapBudget", () => {
     expect(analysis.truncatedFiles[0]?.causes).toStrictEqual([]);
   });
 
-  it("accounts for the fixed USER.md budget", () => {
+  it("reports a full USER.md inside the configured budget without a false warning", () => {
     const analysis = analyzeBootstrapBudget({
       files: [
         {
           name: "USER.md",
           path: "/tmp/USER.md",
           missing: false,
-          rawChars: 5_000,
-          injectedChars: 4_000,
-          truncated: true,
+          rawChars: 6181,
+          injectedChars: 6181,
+          truncated: false,
         },
       ],
-      bootstrapMaxChars: 20_000,
-      bootstrapTotalMaxChars: 60_000,
+      bootstrapMaxChars: 20000,
+      bootstrapTotalMaxChars: 60000,
     });
-
-    expect(analysis.truncatedFiles[0]?.causes).toContain("per-file-limit");
-    const lines = buildBootstrapPromptWarning({ analysis, mode: "always" }).lines;
-    expect(lines).toContain("USER.md has a fixed 4000-character bootstrap cap; keep it compact.");
-    expect(lines.join("\n")).not.toContain("raise agents.defaults.bootstrapMaxChars");
+    expect(analysis.files[0]?.effectiveFileLimit).toBe(20000);
+    expect(analysis.nearLimitFiles).toHaveLength(0);
+    expect(buildBootstrapPromptWarning({ analysis, mode: "always" }).lines).toEqual([]);
   });
-
   it("keeps USER.md advice accurate for lower per-file and exhausted total limits", () => {
     const lowerPerFile = analyzeBootstrapBudget({
       files: [
@@ -241,8 +238,8 @@ describe("analyzeBootstrapBudget", () => {
       analysis: exhaustedTotal,
       mode: "always",
     }).lines;
-    expect(exhaustedTotal.truncatedFiles[0]?.causes).toContain("total-limit");
-    expect(exhaustedLines.join("\n")).toContain("fixed 4000-character");
+    expect(exhaustedTotal.truncatedFiles[0]?.causes).toStrictEqual(["total-limit"]);
+    expect(exhaustedLines.join("\n")).not.toContain("fixed 4000-character");
     expect(exhaustedLines.join("\n")).toContain("bootstrapTotalMaxChars");
 
     const laterExhaustion = analyzeBootstrapBudget({
@@ -269,7 +266,7 @@ describe("analyzeBootstrapBudget", () => {
     });
     const user = laterExhaustion.truncatedFiles.find((file) => file.name === "USER.md");
     const soul = laterExhaustion.truncatedFiles.find((file) => file.name === "SOUL.md");
-    expect(user?.causes).toStrictEqual(["per-file-limit"]);
+    expect(user?.causes).toStrictEqual(["total-limit"]);
     expect(soul?.causes).toContain("total-limit");
   });
 });
