@@ -354,6 +354,8 @@ export function createSlackDurableIngress(
           settleSession();
           monitor.requestDrain();
         },
+        onDeferredHeartbeat: () => lifecycle.onDeferredHeartbeat?.(),
+        deferredHeartbeatIntervalMs: lifecycle.deferredHeartbeatIntervalMs,
         onAbandoned: async () => {
           try {
             await lifecycle.onAbandoned();

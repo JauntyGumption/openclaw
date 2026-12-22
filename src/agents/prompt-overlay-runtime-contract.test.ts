@@ -13,6 +13,7 @@ import {
   sharedGpt5PersonalityConfig,
 } from "openclaw/plugin-sdk/agent-runtime-test-contracts";
 import { describe, expect, it } from "vitest";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   GPT5_BEHAVIOR_CONTRACT,
   GPT5_FRIENDLY_CHAT_PROMPT_OVERLAY,
@@ -64,7 +65,15 @@ describe("GPT-5 prompt overlay runtime contract", () => {
       params: {
         providerId: CODEX_CONTRACT_PROVIDER_ID,
         modelId: GPT5_CONTRACT_MODEL_ID,
-        config: openAiPluginPersonalityConfig("on"),
+        config: {
+          plugins: {
+            entries: {
+              openai: {
+                config: { personality: "on" },
+              },
+            },
+          },
+        } satisfies OpenClawConfig,
       },
     },
     {

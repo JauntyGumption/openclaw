@@ -852,6 +852,7 @@ describe("AgentSession compaction", () => {
   it("invalidates context-bound state before the completed event and overflow retry", async () => {
     const contextState = new Map([["skill", true]]);
     const contextSizesAtCompactionEnd: number[] = [];
+    const contextReplacementOrder: string[] = [];
     let agentRequests = 0;
     streamMocks.streamSimple.mockImplementation((activeModel: Model) => {
       agentRequests += 1;
@@ -868,7 +869,13 @@ describe("AgentSession compaction", () => {
       settingsManager: createAutoCompactionSettings(),
       resourceLoader: createResourceLoader(createCompactionHandlers()),
     });
-    session[agentSessionSetContextReplacementHook](() => contextState.clear());
+    session[agentSessionSetContextReplacementHook](
+      () => {
+        contextReplacementOrder.push("replace");
+        contextState.clear();
+      },
+      () => contextReplacementOrder.push("assert-active"),
+    );
     session.subscribe((event) => {
       if (event.type === "compaction_end" && event.outcome.status === "completed") {
         contextSizesAtCompactionEnd.push(contextState.size);
@@ -879,6 +886,7 @@ describe("AgentSession compaction", () => {
 
     expect(agentRequests).toBe(2);
     expect(contextState.size).toBe(0);
+    expect(contextReplacementOrder).toEqual(["assert-active", "replace"]);
     expect(contextSizesAtCompactionEnd).toEqual([0]);
   });
 

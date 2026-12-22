@@ -138,6 +138,98 @@ it("reserves the transcript header inside the exact byte limit", async () => {
   });
 });
 
+it("treats a bounded clear-reset suffix as semantically complete", async () => {
+  await withBoundedContextScope(async (scope) => {
+    await persistSessionTranscriptTurn(scope, {
+      messages: [
+        { eventId: "old-1", parentId: null, message: { role: "user", content: "old one" } },
+        {
+          eventId: "old-2",
+          parentId: "old-1",
+          message: { role: "assistant", content: "old two" },
+        },
+        {
+          eventId: "old-3",
+          parentId: "old-2",
+          message: { role: "user", content: "old three" },
+        },
+      ],
+      touchSessionEntry: false,
+    });
+    await appendTranscriptEvent(scope, {
+      type: "reset",
+      id: "clear-reset",
+      parentId: "old-3",
+      timestamp: "2026-12-06T00:00:00.000Z",
+      reason: "new",
+    });
+    await persistSessionTranscriptTurn(scope, {
+      messages: [
+        {
+          eventId: "post-reset",
+          parentId: "clear-reset",
+          message: { role: "user", content: "fresh turn" },
+        },
+      ],
+      touchSessionEntry: false,
+    });
+    await waitForSessionTranscriptProjection(scope);
+
+    const context = readSessionTranscriptBoundedActiveContextCore(scope, {
+      maxBytes: 4096,
+      maxEvents: 2,
+    });
+
+    expect(context.events.map((event) => (event as { id?: string }).id)).toEqual([
+      scope.sessionId,
+      "clear-reset",
+      "post-reset",
+    ]);
+    expect(context.truncated).toBe(true);
+    expect(context.semanticContextComplete).toBe(true);
+  });
+});
+
+it("rejects a clear-reset suffix that itself exceeds the hydration bound", async () => {
+  await withBoundedContextScope(async (scope) => {
+    await persistSessionTranscriptTurn(scope, {
+      messages: [{ eventId: "old", parentId: null, message: { role: "user", content: "old" } }],
+      touchSessionEntry: false,
+    });
+    await appendTranscriptEvent(scope, {
+      type: "reset",
+      id: "clear-reset",
+      parentId: "old",
+      timestamp: "2026-12-06T00:00:00.000Z",
+      reason: "new",
+    });
+    await persistSessionTranscriptTurn(scope, {
+      messages: [
+        {
+          eventId: "fresh-1",
+          parentId: "clear-reset",
+          message: { role: "user", content: "fresh one" },
+        },
+        {
+          eventId: "fresh-2",
+          parentId: "fresh-1",
+          message: { role: "assistant", content: "fresh two" },
+        },
+      ],
+      touchSessionEntry: false,
+    });
+    await waitForSessionTranscriptProjection(scope);
+
+    const context = readSessionTranscriptBoundedActiveContextCore(scope, {
+      maxBytes: 4096,
+      maxEvents: 2,
+    });
+
+    expect(context.truncated).toBe(true);
+    expect(context.semanticContextComplete).toBe(false);
+  });
+});
+
 it("rejects an oversized header before acquiring its payload", async () => {
   await withBoundedContextScope(async (scope) => {
     const marker = "synthetic-oversized-header:";

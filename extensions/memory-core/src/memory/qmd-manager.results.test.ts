@@ -329,7 +329,10 @@ describe("QmdMemoryManager result resolution and status", () => {
     spawnMock.mockImplementation((_cmd: string, args: string[]) => {
       if (args[0] === "status") {
         const child = createMockChild({ autoClose: false });
-        statusKill = vi.fn();
+        statusKill = vi.fn(() => {
+          queueMicrotask(() => child.closeWith(null));
+          return true;
+        });
         child.kill = statusKill;
         return child;
       }

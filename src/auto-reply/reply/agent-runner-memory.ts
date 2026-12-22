@@ -28,6 +28,7 @@ import {
   resolvePersistedSessionRuntimeId,
   resolveSessionRuntimeOverrideForProvider,
 } from "../../agents/session-runtime-compat.js";
+import { SessionManager } from "../../agents/sessions/session-manager.js";
 import {
   resolveCandidateThinkingLevel,
   resolveEffectiveAgentRuntime,
@@ -51,6 +52,7 @@ import {
   updateSessionEntry,
 } from "../../config/sessions/session-accessor.js";
 import { resolveSessionStorePathForScope } from "../../config/sessions/session-store-path.js";
+import { SessionTranscriptReadFenceError } from "../../config/sessions/session-transcript-read-fence.js";
 import { selectSessionTranscriptLeafControlledPath } from "../../config/sessions/transcript-tree.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { readSessionMessagesAsync } from "../../gateway/session-transcript-readers.js";
@@ -88,6 +90,7 @@ import {
 } from "./memory-flush.js";
 import { readPostCompactionContext } from "./post-compaction-context.js";
 import { refreshQueuedFollowupSession, type FollowupRun } from "./queue.js";
+import { startFollowupRunPreAdoptionHeartbeat } from "./queue/types.js";
 import { isRenderablePayload } from "./reply-payloads-base.js";
 import type { ReplyOperation } from "./reply-run-registry.js";
 import { incrementCompactionCount } from "./session-updates.js";
@@ -391,6 +394,14 @@ type SessionTranscriptUsageSnapshot = {
   trailingMessages: AgentMessage[];
 };
 
+type SessionTranscriptUsageScan =
+  | {
+      kind: "usage";
+      usage: NonNullable<ReturnType<typeof normalizeUsage>>;
+      trailingMessages: AgentMessage[];
+    }
+  | { kind: "boundary" };
+
 function hasUsableProviderPromptUsage(
   usage: SessionTranscriptUsageSnapshot | undefined,
 ): usage is SessionTranscriptUsageSnapshot & { promptTokens: number } {
@@ -418,12 +429,7 @@ const TRANSCRIPT_OUTPUT_READ_BUFFER_TOKENS = 8192;
 const SQLITE_USAGE_TAIL_MAX_EVENTS = 512;
 
 function deriveTranscriptUsageSnapshot(
-  snapshot:
-    | {
-        usage?: ReturnType<typeof normalizeUsage>;
-        trailingMessages: AgentMessage[];
-      }
-    | undefined,
+  snapshot: Extract<SessionTranscriptUsageScan, { kind: "usage" }> | undefined,
 ): SessionTranscriptUsageSnapshot | undefined {
   const usage = snapshot?.usage;
   if (!usage) {
@@ -445,12 +451,9 @@ function deriveTranscriptUsageSnapshot(
   };
 }
 
-function readLatestNonzeroUsageSnapshotFromTranscriptEvents(events: readonly unknown[]):
-  | {
-      usage: NonNullable<ReturnType<typeof normalizeUsage>>;
-      trailingMessages: AgentMessage[];
-    }
-  | undefined {
+function readLatestNonzeroUsageSnapshotFromTranscriptEvents(
+  events: readonly unknown[],
+): SessionTranscriptUsageScan | undefined {
   const activeEvents = selectSessionTranscriptLeafControlledPath(events) ?? events;
   const trailingMessages: AgentMessage[] = [];
   for (const event of activeEvents.toReversed()) {
@@ -459,7 +462,7 @@ function readLatestNonzeroUsageSnapshotFromTranscriptEvents(events: readonly unk
     }
     const record = event as { message?: unknown; type?: unknown; usage?: UsageLike };
     if (record.type === "compaction" || record.type === "reset") {
-      return undefined;
+      return { kind: "boundary" };
     }
     const message =
       record.message && typeof record.message === "object" && !Array.isArray(record.message)
@@ -476,7 +479,7 @@ function readLatestNonzeroUsageSnapshotFromTranscriptEvents(events: readonly unk
       return undefined;
     }
     if (usage && hasNonzeroUsage(usage)) {
-      return { usage, trailingMessages: trailingMessages.toReversed() };
+      return { kind: "usage", usage, trailingMessages: trailingMessages.toReversed() };
     }
     if (message) {
       trailingMessages.push(message);
@@ -536,9 +539,11 @@ function readSqliteSessionLogSnapshot(
         options.usageEventLimit ?? SQLITE_USAGE_TAIL_MAX_EVENTS,
       );
       if (options.includeUsage) {
+        const usageScan = readLatestNonzeroUsageSnapshotFromTranscriptEvents(events);
         snapshot.usage = deriveTranscriptUsageSnapshot(
-          readLatestNonzeroUsageSnapshotFromTranscriptEvents(events),
+          usageScan?.kind === "usage" ? usageScan : undefined,
         );
+        snapshot.usageBoundary = usageScan?.kind === "boundary";
       }
       if (options.includeTurnTaint) {
         const scan = readActiveTurnTaintFromTranscriptEvents(events);
@@ -560,6 +565,7 @@ type SessionLogSnapshot = {
   eventCount?: number;
   turnTainted?: boolean;
   usage?: SessionTranscriptUsageSnapshot;
+  usageBoundary?: boolean;
 };
 
 async function appendPostCompactionRefreshPrompt(params: {
@@ -617,6 +623,7 @@ type TranscriptTokenEstimate = {
     | "prompt_projection";
   outputTokens?: number;
   promptIncludesOutput?: boolean;
+  supersedesPersistedTokens?: boolean;
   transcriptByteSize?: number;
 };
 
@@ -643,6 +650,7 @@ async function estimateProviderPromptTokensFromMessages(
 
 async function estimatePromptTokensFromSessionTranscript(params: {
   agentId?: string;
+  abortSignal?: AbortSignal;
   sessionId?: string;
   sessionKey?: string;
   storePath?: string;
@@ -662,12 +670,13 @@ async function estimatePromptTokensFromSessionTranscript(params: {
       includeUsage: true,
     });
     let usage = snapshot.usage;
+    let usageBoundary = snapshot.usageBoundary === true;
     if (
       !hasUsableProviderPromptUsage(usage) &&
       typeof snapshot.eventCount === "number" &&
       snapshot.eventCount > SQLITE_USAGE_TAIL_MAX_EVENTS
     ) {
-      usage = readSessionLogSnapshot({
+      const expandedSnapshot = readSessionLogSnapshot({
         agentId: params.agentId,
         sessionId,
         sessionKey: params.sessionKey,
@@ -675,7 +684,9 @@ async function estimatePromptTokensFromSessionTranscript(params: {
         includeByteSize: false,
         includeUsage: true,
         usageEventLimit: snapshot.eventCount,
-      }).usage;
+      });
+      usage = expandedSnapshot.usage;
+      usageBoundary = expandedSnapshot.usageBoundary === true;
     }
     const normalizedOutputTokens =
       typeof usage?.outputTokens === "number" &&
@@ -700,18 +711,58 @@ async function estimatePromptTokensFromSessionTranscript(params: {
         transcriptByteSize: snapshot.byteSize,
       };
     }
-    const messages = (await readSessionMessagesAsync(
-      {
-        agentId: params.agentId ?? resolveAgentIdFromSessionKey(params.sessionKey),
-        sessionId,
-        sessionKey: params.sessionKey,
-        storePath: params.storePath,
-      },
-      {
+    const scope = {
+      agentId: params.agentId ?? resolveAgentIdFromSessionKey(params.sessionKey),
+      sessionId,
+      sessionKey: params.sessionKey,
+      storePath: params.storePath,
+    };
+
+    const readLegacyProjection = async (): Promise<AgentMessage[]> => {
+      params.abortSignal?.throwIfAborted();
+      const messages = (await readSessionMessagesAsync(scope, {
         mode: "full",
-        reason: "preflight-compaction-estimate",
-      },
-    )) as AgentMessage[];
+        reason: "preflight-compaction-estimate-legacy",
+      })) as AgentMessage[];
+      params.abortSignal?.throwIfAborted();
+      return messages.filter(
+        (message) => !("excludeFromContext" in message && message.excludeFromContext === true),
+      );
+    };
+
+    let messages: AgentMessage[];
+    if (!scope.storePath || !scope.sessionKey) {
+      messages = await readLegacyProjection();
+    } else {
+      try {
+        params.abortSignal?.throwIfAborted();
+        const context = SessionManager.openModelContext({
+          ...scope,
+          sessionKey: scope.sessionKey,
+          storePath: scope.storePath,
+        });
+        params.abortSignal?.throwIfAborted();
+
+        const projected = context.buildSessionContext().messages;
+        messages =
+          projected.length > 0 || context.getEntries().length > 0
+            ? projected
+            : await readLegacyProjection();
+      } catch (error) {
+        params.abortSignal?.throwIfAborted();
+        if (error instanceof SessionTranscriptReadFenceError) {
+          throw error;
+        }
+        if (
+          !(error instanceof Error) ||
+          error.message !==
+            "Persisted legacy session transcripts require doctor/import migration before runtime use"
+        ) {
+          throw error;
+        }
+        messages = await readLegacyProjection();
+      }
+    }
     const estimatedTokens = await estimateProviderPromptTokensFromMessages(
       messages,
       params.contextWindowTokens,
@@ -725,10 +776,17 @@ async function estimatePromptTokensFromSessionTranscript(params: {
       // Full-message estimation already includes assistant content. Preserve
       // output only for projection against a separate persisted prompt fact.
       promptIncludesOutput: true,
+      // A compaction/reset boundary newer than every provider usage fact makes
+      // SessionEntry.totalTokens pre-boundary even if a crash left it marked fresh.
+      supersedesPersistedTokens: usageBoundary || undefined,
       outputTokens: normalizedOutputTokens,
       transcriptByteSize: snapshot.byteSize,
     };
-  } catch {
+  } catch (error) {
+    params.abortSignal?.throwIfAborted();
+    if (error instanceof SessionTranscriptReadFenceError) {
+      throw error;
+    }
     return undefined;
   }
 }
@@ -855,6 +913,7 @@ export async function runSessionCompactionIfNeeded(params: {
           sessionKey: compactionSessionKey,
           storePath: compactionStorePath,
           contextWindowTokens,
+          abortSignal: params.abortSignal,
         });
   const transcriptSizeSnapshot =
     shouldCheckActiveTranscriptBytes && transcriptUsageTokens?.transcriptByteSize === undefined
@@ -941,7 +1000,8 @@ export async function runSessionCompactionIfNeeded(params: {
         )
       : undefined;
   const freshProjectedTokenCount =
-    typeof freshPersistedTokens === "number"
+    typeof freshPersistedTokens === "number" &&
+    transcriptUsageTokens?.supersedesPersistedTokens !== true
       ? resolveEffectivePromptTokens(
           freshPersistedTokens,
           transcriptOutputTokens,
@@ -1020,6 +1080,10 @@ export async function runSessionCompactionIfNeeded(params: {
   };
   // Provider work can outlive the caller; never account against a replacement session row.
   let expectedSession = entry;
+  const stopHeartbeat = startFollowupRunPreAdoptionHeartbeat(
+    params.followupRun.turnAdoptionLifecycle,
+    params.abortSignal,
+  );
   try {
     await notifyStartCompaction();
     assertActive();
@@ -1205,6 +1269,8 @@ export async function runSessionCompactionIfNeeded(params: {
       await notifyCompaction("incomplete");
     }
     throw err;
+  } finally {
+    stopHeartbeat?.();
   }
 }
 

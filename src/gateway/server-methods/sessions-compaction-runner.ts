@@ -1,23 +1,17 @@
 // Model-backed compaction request construction.
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { resolveAgentWorkspaceDir } from "../../agents/agent-scope.js";
+import { resolveCompactionSessionContextLimits } from "../../agents/embedded-agent-runner/compaction-session-context-limits.js";
 import { compactEmbeddedAgentSession } from "../../agents/embedded-agent.js";
 import { resolveManualCompactionCliTarget } from "../../agents/session-runtime-compat.js";
 import { preflightManualSessionCompaction } from "../../agents/sessions/manual-compaction-preflight.js";
-import { isIndexedSessionEntry } from "../../agents/sessions/session-manager-codec.js";
+import { SessionManager } from "../../agents/sessions/session-manager.js";
 import { resolveIngressWorkspaceOverrideForSessionRun } from "../../agents/spawned-context.js";
 import { normalizeReasoningLevel, normalizeThinkLevel } from "../../auto-reply/thinking.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import { resolveSessionAuthProfileOverrideSource } from "../../config/sessions/auth-profile-override-provenance.js";
 import { resolveCurrentSessionPrimaryConversation } from "../../config/sessions/conversation-registry.js";
-import {
-  loadTranscriptEvents,
-  resolveSessionTranscriptRuntimeTarget,
-} from "../../config/sessions/session-accessor.js";
-import {
-  scanSessionTranscriptTree,
-  selectSessionTranscriptTreePathNodes,
-} from "../../config/sessions/transcript-tree.js";
+import { resolveSessionTranscriptRuntimeTarget } from "../../config/sessions/session-accessor.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { resolveSessionModelRef } from "../session-utils.js";
 
@@ -62,24 +56,27 @@ export async function preflightGatewaySessionCompaction(
     return undefined;
   }
   try {
-    const transcriptEvents = await loadTranscriptEvents({
-      agentId: params.agentId,
-      sessionId: params.sessionId,
-      sessionKey: params.sessionStoreKey,
-      storePath: params.storePath,
+    const transcriptTarget = await resolveGatewayCompactionTranscriptTarget(params);
+    let semanticContextComplete = true;
+    const sessionManager = SessionManager.openBounded(transcriptTarget, {
+      ...resolveCompactionSessionContextLimits(),
+      onTruncated: (context) => {
+        semanticContextComplete = context.semanticContextComplete;
+      },
     });
-    const tree = scanSessionTranscriptTree(transcriptEvents);
-    const branch = selectSessionTranscriptTreePathNodes(tree, tree.leafId)
-      .map((node) => node.entry)
-      .filter(isIndexedSessionEntry);
-    const preflight = preflightManualSessionCompaction(branch, {
+    // An incomplete bounded branch cannot prove that compaction is a no-op.
+    // Let the canonical compaction owner surface its guarded failure instead.
+    if (!semanticContextComplete) {
+      return undefined;
+    }
+    const preflight = preflightManualSessionCompaction(sessionManager.getBranch(), {
       enabled: true,
       reserveTokens: 0,
       keepRecentTokens: 0,
     });
     return preflight.compactable ? undefined : { reason: preflight.reason };
   } catch {
-    // Preserve the existing compaction error path for malformed or unavailable transcripts.
+    // Preserve the canonical compaction error path for malformed or unavailable transcripts.
     return undefined;
   }
 }

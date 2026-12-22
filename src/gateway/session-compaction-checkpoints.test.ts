@@ -5,6 +5,7 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { CURRENT_SESSION_VERSION, SessionManager } from "openclaw/plugin-sdk/agent-sessions";
 import type { AssistantMessage } from "openclaw/plugin-sdk/llm";
 import { afterEach, describe, expect, test } from "vitest";
@@ -625,7 +626,7 @@ describe("session-compaction-checkpoints", () => {
     });
   });
 
-  test("reads leaf state from a structured SQLite transcript target", async () => {
+  test("reads leaf state and captures a checkpoint from a structured SQLite target", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-checkpoint-target-leaf-"));
     tempDirs.push(dir);
     const target = {
@@ -654,6 +655,93 @@ describe("session-compaction-checkpoints", () => {
     await expect(readSessionLeafStateFromTranscriptAsync(target)).resolves.toEqual({
       entryId: appended.messageId,
       leafId: appended.messageId,
+    });
+    await expect(
+      createFileBackedCompactionCheckpointStore().captureSnapshot({
+        sessionFile: target.sessionKey,
+        sessionTarget: target,
+      }),
+    ).resolves.toEqual({
+      sessionId: target.sessionId,
+      entryId: appended.messageId,
+      leafId: appended.messageId,
+    });
+  });
+
+  test("reads SQLite leaf state without hydrating malformed historical payloads", async () => {
+    const dir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "openclaw-checkpoint-target-leaf-bounded-"),
+    );
+    tempDirs.push(dir);
+
+    const target = {
+      agentId: "main",
+      sessionId: "structured-leaf-bounded-session",
+      sessionKey: "agent:main:structured-leaf-bounded-session",
+      storePath: path.join(dir, "openclaw-agent.sqlite"),
+    };
+
+    await upsertSessionEntryCore(target, {
+      sessionId: target.sessionId,
+      updatedAt: 1,
+    });
+
+    await appendTranscriptEvent(target, {
+      type: "session",
+      version: CURRENT_SESSION_VERSION,
+      id: target.sessionId,
+      timestamp: "2026-06-15T00:00:00.000Z",
+      cwd: dir,
+    });
+
+    const older = await appendTranscriptMessage(target, {
+      message: {
+        role: "assistant",
+        content: "historical",
+        timestamp: 1,
+      } as unknown as AssistantMessage,
+      now: Date.parse("2026-06-15T00:00:01.000Z"),
+    });
+
+    const latest = await appendTranscriptMessage(target, {
+      message: {
+        role: "assistant",
+        content: "current",
+        timestamp: 2,
+      } as unknown as AssistantMessage,
+      now: Date.parse("2026-06-15T00:00:02.000Z"),
+    });
+
+    const malformed = "{malformed";
+    const database = new DatabaseSync(target.storePath);
+
+    try {
+      const update = database
+        .prepare(
+          `UPDATE transcript_events
+           SET event_json = ?
+           WHERE session_id = ?
+             AND seq = (
+               SELECT seq
+               FROM transcript_event_identities
+               WHERE session_id = ?
+                 AND event_id = ?
+             )`,
+        )
+        .run(malformed, target.sessionId, target.sessionId, older.messageId);
+
+      expect(update.changes).toBe(1);
+    } finally {
+      database.close();
+    }
+
+    // Prove the fixture really does make full transcript hydration unsafe.
+    await expect(loadTranscriptEvents(target)).rejects.toThrow();
+
+    // Checkpoint leaf lookup must use indexed projection identity instead.
+    await expect(readSessionLeafStateFromTranscriptAsync(target)).resolves.toEqual({
+      entryId: latest.messageId,
+      leafId: latest.messageId,
     });
   });
 });

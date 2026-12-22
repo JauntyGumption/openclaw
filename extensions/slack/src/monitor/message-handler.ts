@@ -3,6 +3,7 @@ import {
   createChannelInboundDebouncer,
   shouldDebounceTextInbound,
 } from "openclaw/plugin-sdk/channel-inbound";
+import { fanInChannelIngressLifecycles } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { collectErrorGraphCandidates, formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
@@ -143,8 +144,12 @@ export function createSlackMessageHandler(params: {
       buildSlackDebounceKey(entry.message, ctx.accountId, entry.opts.eventScope?.teamId),
     shouldDebounce: (entry) =>
       !entry.opts.eventScope && shouldDebounceSlackMessage(entry.message, ctx.cfg),
-    onFlush: (entries, createFlush) =>
-      createFlush({
+    onFlush: (entries, createFlush) => {
+      const ingress = fanInChannelIngressLifecycles(
+        entries.map((entry) => entry.opts.turnAdoptionLifecycle),
+      );
+      return createFlush({
+        lifecycle: ingress.lifecycle,
         dispatch: async (admissionLifecycle) => {
           const retryEntries = (sourceError: unknown): boolean => {
             if (
@@ -340,27 +345,19 @@ export function createSlackMessageHandler(params: {
                   onAdopted: async () => {
                     settlementHandedOff = true;
                     await commitClaims();
-                    await turnAdoptionLifecycle?.onAdopted();
                     await admissionLifecycle.onAdopted();
                   },
                   onDeferred: () => {
-                    turnAdoptionLifecycle?.onDeferred();
-                    const admissionAccepted = admissionLifecycle.onDeferred();
-                    if (admissionAccepted === false) {
-                      return false;
-                    }
+                    admissionLifecycle.onDeferred();
                     settlementHandedOff = true;
                     return undefined;
                   },
-                  onDeferredHeartbeat: () => {
-                    turnAdoptionLifecycle?.onDeferredHeartbeat?.();
-                    admissionLifecycle.onDeferredHeartbeat?.();
-                  },
+                  onDeferredHeartbeat: () => admissionLifecycle.onDeferredHeartbeat?.(),
+                  deferredHeartbeatIntervalMs: admissionLifecycle.deferredHeartbeatIntervalMs,
                   onAbandoned: () => {
                     settlementHandedOff = true;
                     releaseClaims();
                     // Slack has no owner-local teardown gated on core claim release.
-                    void turnAdoptionLifecycle?.onAbandoned();
                     void admissionLifecycle.onAbandoned();
                   },
                 };
@@ -399,7 +396,8 @@ export function createSlackMessageHandler(params: {
             throw error;
           }
         },
-      }),
+      });
+    },
     onError: (err) => {
       ctx.runtime.error?.(`slack inbound debounce flush failed: ${formatErrorMessage(err)}`);
     },

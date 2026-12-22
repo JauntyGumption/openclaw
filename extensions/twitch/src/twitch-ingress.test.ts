@@ -20,6 +20,34 @@ afterEach(() => {
 });
 
 describe("Twitch durable ingress", () => {
+  it("projects watchdog heartbeat cadence into channel delivery", async () => {
+    await withTwitchIngressTestQueue(async (queue) => {
+      let observedCadence: number | undefined;
+      const deliver = vi.fn(async (_message, lifecycle) => {
+        observedCadence = lifecycle.deferredHeartbeatIntervalMs;
+        lifecycle.onDeferredHeartbeat?.();
+        await lifecycle.onAdopted();
+      });
+      const ingress = createTwitchIngress({
+        accountId: "default",
+        runtime: runtime(),
+        queue,
+        deliver,
+        pollIntervalMs: 5,
+      });
+      ingress.start();
+      try {
+        await ingress.accept(createTwitchIngressTestMessage({ id: "heartbeat-cadence" }));
+        await waitForTwitchIngressVerdict(queue, "heartbeat-cadence", "completed");
+
+        expect(deliver).toHaveBeenCalledOnce();
+        expect(observedCadence).toBeGreaterThan(0);
+      } finally {
+        await ingress.stop();
+      }
+    });
+  });
+
   it("durably appends before dispatch", async () => {
     await withTwitchIngressTestQueue(async (queue) => {
       const realEnqueue = queue.enqueue.bind(queue);

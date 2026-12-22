@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { resolveGlobalSingleton } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import type { ResolvedQmdConfig } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
@@ -95,6 +96,32 @@ export function resolveStableJitterMs(params: { seed: string; windowMs: number }
   return bucket % (Math.floor(params.windowMs) + 1);
 }
 
+async function resolveCanonicalQmdIndexPath(indexPath: string): Promise<string> {
+  let candidate = path.resolve(indexPath);
+  const missingSegments: string[] = [];
+  while (true) {
+    try {
+      const existingPath = await fs.realpath(candidate);
+      const canonicalPath = path.join(existingPath, ...missingSegments.toReversed());
+      return process.platform === "win32" ? canonicalPath.toLowerCase() : canonicalPath;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const parent = path.dirname(candidate);
+      if ((code !== "ENOENT" && code !== "ENOTDIR") || parent === candidate) {
+        throw err;
+      }
+      missingSegments.push(path.basename(candidate));
+      candidate = parent;
+    }
+  }
+}
+
+export async function resolveQmdStoreLeaseKey(indexPath: string): Promise<string> {
+  const canonicalPath = await resolveCanonicalQmdIndexPath(indexPath);
+  const digest = crypto.createHash("sha256").update(canonicalPath).digest("hex");
+  return `store:${digest}`;
+}
+
 function resolveQmdWriteLeaseOptions(expectedMs: number, minWaitMs: number) {
   const expected = Math.max(1, expectedMs);
   return {
@@ -108,11 +135,10 @@ export function resolveQmdEmbedLeaseOptions(embedTimeoutMs: number) {
   return resolveQmdWriteLeaseOptions(embedTimeoutMs, QMD_EMBED_LEASE_MIN_WAIT_MS);
 }
 
-// One per-agent write lease shared by the update and embed phases (both write the
-// same qmd index.sqlite), so a foreground `memory search` dirty-sync and a
-// background gateway update/embed never write the same store at once
-// (writer-vs-writer SQLITE_BUSY, #66339). Sized to the slower of the two writes
-// so a contending caller waits for the in-flight write instead of erroring.
+// One physical-index lease shared by affected search, update, and embed subprocesses.
+// QMD 2.5.3 performs schema writes while opening an index for search, so readers
+// and writers must use the same compatibility fence. Sized to the slower write so
+// a contending caller waits for the in-flight subprocess instead of erroring.
 export function resolveQmdStoreWriteLeaseOptions(updateTimeoutMs: number, embedTimeoutMs: number) {
   return resolveQmdWriteLeaseOptions(
     Math.max(updateTimeoutMs, embedTimeoutMs),

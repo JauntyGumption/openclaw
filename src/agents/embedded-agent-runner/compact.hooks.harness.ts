@@ -781,6 +781,9 @@ export async function loadCompactHooksHarness(options: { durableSession?: boolea
         open: vi.fn(() => ({
           buildSessionContext: vi.fn(() => ({ messages: sessionMessages })),
         })),
+        openBounded: vi.fn(() => ({
+          buildSessionContext: vi.fn(() => ({ messages: sessionMessages })),
+        })),
       },
       SettingsManager: {
         create: vi.fn(() => ({})),

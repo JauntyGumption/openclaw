@@ -277,8 +277,55 @@ const admittingTurnAdoptionLifecycles = new WeakMap<TurnAdoptionLifecycle, Promi
 const retiredTurnAdoptionCancellationLifecycles = new WeakSet<TurnAdoptionLifecycle>();
 const completedTurnAdoptionLifecycles = new WeakSet<TurnAdoptionLifecycle>();
 const completedTurnAdoptionLifecycleCallbacks = new WeakSet<TurnAdoptionLifecycle>();
+const deferredHeartbeatStops = new WeakMap<TurnAdoptionLifecycle, () => void>();
 
 type FollowupLifecycleRun = Pick<FollowupRun, "steerPending" | "turnAdoptionLifecycle">;
+
+export function startFollowupRunPreAdoptionHeartbeat(
+  lifecycle: TurnAdoptionLifecycle | undefined,
+  abortSignal?: AbortSignal,
+): (() => void) | undefined {
+  if (!lifecycle) {
+    return undefined;
+  }
+  const intervalMs = lifecycle.deferredHeartbeatIntervalMs;
+  const heartbeat = lifecycle.onDeferredHeartbeat;
+  if (
+    !heartbeat ||
+    intervalMs === undefined ||
+    !Number.isFinite(intervalMs) ||
+    intervalMs <= 0 ||
+    lifecycle.abortSignal?.aborted ||
+    abortSignal?.aborted ||
+    admittedTurnAdoptionLifecycles.has(lifecycle) ||
+    completedTurnAdoptionLifecycles.has(lifecycle)
+  ) {
+    return undefined;
+  }
+  deferredHeartbeatStops.get(lifecycle)?.();
+  const pulse = () => {
+    try {
+      heartbeat();
+    } catch {
+      // Leave recovery to the ingress watchdog when its liveness callback fails.
+      deferredHeartbeatStops.get(lifecycle)?.();
+    }
+  };
+  const timer = setInterval(pulse, intervalMs).unref();
+  const stop = () => {
+    clearInterval(timer);
+    lifecycle.abortSignal?.removeEventListener("abort", stop);
+    abortSignal?.removeEventListener("abort", stop);
+    if (deferredHeartbeatStops.get(lifecycle) === stop) {
+      deferredHeartbeatStops.delete(lifecycle);
+    }
+  };
+  deferredHeartbeatStops.set(lifecycle, stop);
+  lifecycle.abortSignal?.addEventListener("abort", stop, { once: true });
+  abortSignal?.addEventListener("abort", stop, { once: true });
+  pulse();
+  return stop;
+}
 
 export function markFollowupRunEnqueued(run: FollowupLifecycleRun): boolean {
   const lifecycle = run.turnAdoptionLifecycle;
@@ -287,6 +334,7 @@ export function markFollowupRunEnqueued(run: FollowupLifecycleRun): boolean {
       return false;
     }
     enqueuedTurnAdoptionLifecycles.add(lifecycle);
+    startFollowupRunPreAdoptionHeartbeat(lifecycle);
   }
   return true;
 }
@@ -318,6 +366,7 @@ export async function admitFollowupRunLifecycle(run: FollowupLifecycleRun): Prom
     if (!admittedTurnAdoptionLifecycles.has(lifecycle)) {
       await lifecycle.onAdopted();
       admittedTurnAdoptionLifecycles.add(lifecycle);
+      deferredHeartbeatStops.get(lifecycle)?.();
     }
   });
 
@@ -354,6 +403,7 @@ export function completeFollowupRunLifecycle(run: FollowupLifecycleRun): void {
   };
 
   if (lifecycle && !completedTurnAdoptionLifecycles.has(lifecycle)) {
+    deferredHeartbeatStops.get(lifecycle)?.();
     completedTurnAdoptionLifecycles.add(lifecycle);
   }
 

@@ -49,12 +49,12 @@ describe("embedded attempt phase lifecycle state", () => {
     let timedOut = false;
     let timedOutDuringCompaction = false;
     const messages: never[] = [];
-    const removeTrailingEntries = vi.fn(() => 0);
+    const rewindTrailingEntries = vi.fn(() => 0);
     const sessionManager = {
       appendCustomEntry: vi.fn(),
       buildSessionContext: () => ({ messages }),
       getEntries: () => [],
-      removeTrailingEntries,
+      rewindTrailingEntries,
     };
     const activeSession = {
       agent: { state: { messages } },
@@ -117,7 +117,7 @@ describe("embedded attempt phase lifecycle state", () => {
     });
 
     expect(result.timedOutDuringCompaction).toBe(true);
-    expect(removeTrailingEntries).toHaveBeenCalledOnce();
+    expect(rewindTrailingEntries).toHaveBeenCalledOnce();
   });
 
   it("settles a user-aborted run whose async-task wait throws AbortError", async () => {
@@ -133,7 +133,7 @@ describe("embedded attempt phase lifecycle state", () => {
       appendCustomEntry: vi.fn(),
       buildSessionContext: () => ({ messages }),
       getEntries: () => [],
-      removeTrailingEntries: vi.fn(() => 0),
+      rewindTrailingEntries: vi.fn(() => 0),
     };
     const activeSession = {
       agent: { state: { messages } },
@@ -225,7 +225,7 @@ describe("embedded attempt phase lifecycle state", () => {
       appendCustomEntry: vi.fn(),
       buildSessionContext: () => ({ messages }),
       getEntries: () => [],
-      removeTrailingEntries: vi.fn(() => 0),
+      rewindTrailingEntries: vi.fn(() => 0),
     };
 
     const result = await settleEmbeddedAttemptStream({

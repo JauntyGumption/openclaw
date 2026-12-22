@@ -13,6 +13,7 @@ export {
   resolveSessionFileForSyncTarget,
   sessionPathForFile,
   sessionPathForSessionIdentity,
+  statSessionEntryReadOnlySync,
   statSessionEntrySync,
   type BuildSessionEntryOptions,
   type ResolvedMemorySessionSyncTarget,

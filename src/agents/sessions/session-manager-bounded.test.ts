@@ -205,18 +205,168 @@ it("bounds runtime hydration while preserving older durable transcript rows on r
   ]);
   expect(manager.getEntries()).toHaveLength(2);
   expect(
-    manager.removeTrailingEntries(
+    manager.rewindTrailingEntries(
       (entry) =>
         entry.type === "message" &&
         "content" in entry.message &&
         entry.message.content === "latest",
     ),
   ).toBe(1);
-  await expect(loadTranscriptEvents(scope)).resolves.toMatchObject([
-    { type: "session" },
-    { message: { content: "oldest" } },
-    { message: { content: "middle" } },
-  ]);
+  expect(manager.buildSessionContext().messages).toMatchObject([{ content: "middle" }]);
+  expect(manager.getEntries()).not.toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ message: expect.objectContaining({ content: "oldest" }) }),
+    ]),
+  );
+  await expect(loadTranscriptEvents(scope)).resolves.toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type: "session" }),
+      expect.objectContaining({ message: expect.objectContaining({ content: "oldest" }) }),
+      expect.objectContaining({ message: expect.objectContaining({ content: "middle" }) }),
+      expect.objectContaining({ message: expect.objectContaining({ content: "latest" }) }),
+      expect.objectContaining({ type: "leaf" }),
+    ]),
+  );
+});
+
+it("accepts raw truncation when the complete post-compaction semantic window fits", async () => {
+  const dir = tempDirs.make("openclaw-bounded-semantic-complete-");
+  const scope = {
+    agentId: "main",
+    sessionId: "bounded-semantic-complete",
+    sessionKey: "agent:main:bounded-semantic-complete",
+    storePath: path.join(dir, "openclaw-agent.sqlite"),
+  };
+  await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+
+  const manager = SessionManager.open(scope, dir);
+  for (let index = 0; index < 5; index++) {
+    manager.appendMessage({
+      role: "user",
+      content: `summarized-${index}`,
+      timestamp: index + 1,
+    });
+  }
+
+  const firstKept = manager.appendMessage({
+    role: "user",
+    content: "retained",
+    timestamp: 10,
+  });
+  manager.appendCompaction("summary", firstKept, 100);
+  manager.appendMessage({
+    role: "user",
+    content: "current",
+    timestamp: 11,
+  });
+
+  const limits = { maxEvents: 3, maxBytes: 4096 };
+  const context = readSessionTranscriptBoundedActiveContextCore(scope, limits);
+
+  expect(context.truncated).toBe(true);
+  expect(context.semanticContextComplete).toBe(true);
+
+  const onTruncated = vi.fn(
+    (bounded: ReturnType<typeof readSessionTranscriptBoundedActiveContextCore>) => {
+      expect(bounded.semanticContextComplete).toBe(true);
+    },
+  );
+
+  const reopened = SessionManager.openBounded(scope, {
+    ...limits,
+    onTruncated,
+  });
+
+  expect(onTruncated).toHaveBeenCalledOnce();
+  expect(reopened.buildSessionContext()).toEqual(manager.buildSessionContext());
+});
+
+it("opens a bounded clear-reset window without hydrating discarded durable history", async () => {
+  const dir = tempDirs.make("openclaw-bounded-clear-reset-");
+  const scope = {
+    agentId: "main",
+    sessionId: "bounded-clear-reset",
+    sessionKey: "agent:main:bounded-clear-reset",
+    storePath: path.join(dir, "openclaw-agent.sqlite"),
+  };
+  await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+
+  const manager = SessionManager.open(scope, dir);
+  for (let index = 0; index < 5; index++) {
+    manager.appendMessage({
+      role: "user",
+      content: `discarded-${index}`,
+      timestamp: index + 1,
+    });
+  }
+  manager.appendResetBoundary("new");
+  manager.appendMessage({ role: "user", content: "fresh", timestamp: 10 });
+
+  const limits = { maxEvents: 2, maxBytes: 4096 };
+  const context = readSessionTranscriptBoundedActiveContextCore(scope, limits);
+  expect(context.truncated).toBe(true);
+  expect(context.semanticContextComplete).toBe(true);
+
+  const onTruncated = vi.fn(
+    (bounded: ReturnType<typeof readSessionTranscriptBoundedActiveContextCore>) => {
+      expect(bounded.semanticContextComplete).toBe(true);
+    },
+  );
+  const reopened = SessionManager.openBounded(scope, { ...limits, onTruncated });
+
+  expect(onTruncated).toHaveBeenCalledOnce();
+  expect(reopened.buildSessionContext()).toEqual(manager.buildSessionContext());
+  await expect(loadTranscriptEvents(scope)).resolves.toHaveLength(8);
+});
+
+it("keeps genuinely oversized post-compaction semantic context fail-closed", async () => {
+  const dir = tempDirs.make("openclaw-bounded-semantic-incomplete-");
+  const scope = {
+    agentId: "main",
+    sessionId: "bounded-semantic-incomplete",
+    sessionKey: "agent:main:bounded-semantic-incomplete",
+    storePath: path.join(dir, "openclaw-agent.sqlite"),
+  };
+  await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+
+  const manager = SessionManager.open(scope, dir);
+  manager.appendMessage({
+    role: "user",
+    content: "summarized",
+    timestamp: 1,
+  });
+
+  const firstKept = manager.appendMessage({
+    role: "user",
+    content: "retained",
+    timestamp: 2,
+  });
+  manager.appendCompaction("summary", firstKept, 100);
+
+  for (let index = 0; index < 3; index++) {
+    manager.appendMessage({
+      role: "user",
+      content: `live-${index}`,
+      timestamp: index + 3,
+    });
+  }
+
+  const limits = { maxEvents: 3, maxBytes: 4096 };
+  const context = readSessionTranscriptBoundedActiveContextCore(scope, limits);
+
+  expect(context.truncated).toBe(true);
+  expect(context.semanticContextComplete).toBe(false);
+
+  expect(() =>
+    SessionManager.openBounded(scope, {
+      ...limits,
+      onTruncated: (bounded) => {
+        if (!bounded.semanticContextComplete) {
+          throw new Error("semantic context incomplete");
+        }
+      },
+    }),
+  ).toThrow("semantic context incomplete");
 });
 
 it("preserves inactive siblings when the bounded active branch fits its limits", async () => {
@@ -269,4 +419,78 @@ it("preserves inactive siblings when the bounded active branch fits its limits",
       }),
     ]),
   );
+});
+
+it("appends a compaction boundary from a bounded view without losing omitted durable history", async () => {
+  const dir = tempDirs.make("openclaw-bounded-compaction-");
+  const scope = {
+    agentId: "main",
+    sessionId: "bounded-compaction-session",
+    sessionKey: "agent:main:bounded-compaction",
+    storePath: path.join(dir, "openclaw-agent.sqlite"),
+  };
+
+  await upsertSessionEntryCore(scope, {
+    sessionId: scope.sessionId,
+    updatedAt: 1,
+  });
+
+  await appendTranscriptMessage(scope, {
+    cwd: dir,
+    eventId: "oldest",
+    message: { role: "user", content: "old durable history" },
+  });
+
+  await appendTranscriptMessage(scope, {
+    cwd: dir,
+    eventId: "summarized",
+    parentId: "oldest",
+    message: { role: "assistant", content: "history to summarize" },
+  });
+
+  await appendTranscriptMessage(scope, {
+    cwd: dir,
+    eventId: "kept",
+    parentId: "summarized",
+    message: { role: "user", content: "retained tail" },
+  });
+
+  const bounded = SessionManager.openBounded(scope, {
+    cwd: dir,
+    maxBytes: 4096,
+    maxEvents: 2,
+  });
+
+  expect(bounded.getEntry("oldest")).toBeUndefined();
+  expect(bounded.getEntry("kept")).toBeDefined();
+
+  bounded.appendCompaction("bounded summary", "kept", 123);
+
+  const durable = await loadTranscriptEvents(scope);
+
+  expect(durable).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: "oldest" }),
+      expect.objectContaining({ id: "summarized" }),
+      expect.objectContaining({ id: "kept" }),
+      expect.objectContaining({
+        type: "compaction",
+        summary: "bounded summary",
+        firstKeptEntryId: "kept",
+      }),
+    ]),
+  );
+
+  const reopened = SessionManager.open(scope, dir);
+
+  expect(reopened.buildSessionContext().messages).toMatchObject([
+    {
+      role: "compactionSummary",
+      summary: "bounded summary",
+    },
+    {
+      role: "user",
+      content: "retained tail",
+    },
+  ]);
 });

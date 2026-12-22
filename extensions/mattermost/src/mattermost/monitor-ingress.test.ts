@@ -83,6 +83,27 @@ afterEach(() => {
 });
 
 describe("Mattermost durable ingress", () => {
+  it("projects watchdog heartbeat cadence into channel dispatch", async () => {
+    await withQueue(async (queue) => {
+      let observedCadence: number | undefined;
+      const dispatch = vi.fn(async (_post, _payload, lifecycle) => {
+        observedCadence = lifecycle.deferredHeartbeatIntervalMs;
+        lifecycle.onDeferredHeartbeat?.();
+        await lifecycle.onAdopted();
+      });
+      const monitor = startMonitor(queue, dispatch);
+      try {
+        await monitor.receive(postedEvent({ postId: "post-heartbeat-cadence" }));
+        await monitor.waitForIdle();
+
+        expect(dispatch).toHaveBeenCalledOnce();
+        expect(observedCadence).toBe(Math.floor(5_000 / 3));
+      } finally {
+        await monitor.stop();
+      }
+    });
+  });
+
   it("visibly rejects an authorless event without disconnecting subsequent ingress", async () => {
     await withQueue(async (queue) => {
       const enqueue = vi.spyOn(queue, "enqueue");

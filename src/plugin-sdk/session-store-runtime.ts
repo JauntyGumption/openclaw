@@ -412,14 +412,20 @@ export function listSessionEntries(
 }
 
 /** Reads transcript events for a live SQLite-backed session identity. */
-export function loadTranscriptEventsSync(params: {
-  agentId?: string;
-  env?: NodeJS.ProcessEnv;
-  sessionId: string;
-  sessionKey?: string;
-  storePath?: string;
-}): SessionStoreTranscriptEvent[] {
-  return loadAccessorTranscriptEventsSync(params);
+export function loadTranscriptEventsSync(
+  params: {
+    agentId?: string;
+    env?: NodeJS.ProcessEnv;
+    sessionId: string;
+    sessionKey?: string;
+    storePath?: string;
+  },
+  options: {
+    /** Reduce each decoded event synchronously before retaining the snapshot. */
+    projectEvent?: (event: SessionStoreTranscriptEvent) => SessionStoreTranscriptEvent;
+  } = {},
+): SessionStoreTranscriptEvent[] {
+  return loadAccessorTranscriptEventsSync(params, options);
 }
 
 /** Reads transcript freshness and byte size without materializing event rows. */

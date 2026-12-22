@@ -306,6 +306,31 @@ describe("Slack durable ingress", () => {
     });
   });
 
+  it("preserves watchdog heartbeat through the routed lifecycle", async () => {
+    await withQueue(async (queue) => {
+      let observedCadence: number | undefined;
+      const processEvent = vi.fn(async (receiverEvent: ReceiverEvent) => {
+        const lifecycle = resolveSlackIngressTurnLifecycle(receiverEvent.customProperties);
+        observedCadence = lifecycle?.deferredHeartbeatIntervalMs;
+        lifecycle?.onDeferredHeartbeat?.();
+        await lifecycle?.onAdopted();
+      });
+      const { ingress, receive } = attachIngress(queue, processEvent, {
+        adoptionStallTimeoutMs: 90,
+      });
+      ingress.start();
+      try {
+        await receive(createReceiverEvent("Ev-heartbeat-cadence"));
+        await ingress.waitForIdle();
+
+        expect(processEvent).toHaveBeenCalledOnce();
+        expect(observedCadence).toBe(30);
+      } finally {
+        await ingress.stop();
+      }
+    });
+  });
+
   it("dispatches independently routed threads concurrently after session ownership is established", async () => {
     await withQueue(async (queue) => {
       let releaseFirstDispatch: () => void = () => {};

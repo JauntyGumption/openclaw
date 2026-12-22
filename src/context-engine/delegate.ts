@@ -120,6 +120,7 @@ export async function delegateCompactionToRuntime(
     ok: result.ok,
     compacted: result.compacted,
     reason: result.reason,
+    deferredMaintenance: result.deferredMaintenance,
     result: result.result
       ? {
           summary: result.result.summary,

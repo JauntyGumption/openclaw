@@ -1540,6 +1540,8 @@ test("sessions.compact returns a no-op without interrupting an active admission"
     totalLines: 2,
   });
 
+  const { SessionManager } = await getSessionManagerModule();
+  const openBoundedSpy = vi.spyOn(SessionManager, "openBounded");
   let interrupted = false;
   const admission = await beginSessionWorkAdmission({
     scope: storePath,
@@ -1566,9 +1568,18 @@ test("sessions.compact returns a no-op without interrupting an active admission"
     });
     expect(interrupted).toBe(false);
     expect(isSessionWorkAdmissionActive(storePath, [sessionId])).toBe(true);
+    expect(openBoundedSpy).toHaveBeenCalledTimes(1);
+    expect(openBoundedSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId, sessionKey: "agent:main:main", storePath }),
+      expect.objectContaining({
+        maxBytes: 16 * 1024 * 1024,
+        maxEvents: 10_000,
+      }),
+    );
     expect(embeddedRunMock.compactEmbeddedAgentSession).not.toHaveBeenCalled();
     expectNoSessionQueueCleanup();
   } finally {
+    openBoundedSpy.mockRestore();
     admission.release();
     ws.close();
   }

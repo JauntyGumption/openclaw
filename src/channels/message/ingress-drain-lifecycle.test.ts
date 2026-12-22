@@ -22,6 +22,10 @@ describe("channel ingress drain lifecycle", () => {
       onDeferred: () => {
         calls.push("deferred");
       },
+      onDeferredHeartbeat: () => {
+        calls.push("heartbeat");
+      },
+      deferredHeartbeatIntervalMs: 333,
       onAbandoned: () => {
         calls.push("abandoned");
       },
@@ -30,6 +34,7 @@ describe("channel ingress drain lifecycle", () => {
     expect(bound.turnAdoptionLifecycle).toMatchObject({
       admission: "exclusive",
       abortSignal: abort.signal,
+      deferredHeartbeatIntervalMs: 333,
     });
     expect("onFailed" in bound.turnAdoptionLifecycle).toBe(false);
     expect("onCancelled" in bound.turnAdoptionLifecycle).toBe(false);

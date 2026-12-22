@@ -1,9 +1,13 @@
 // Memory Host SDK module implements session files behavior.
-import fsSync from "node:fs";
+import fsSync, { type BigIntStats } from "node:fs";
+import fs from "node:fs/promises";
 import path from "node:path";
+import type { Readable } from "node:stream";
+import { TextDecoder } from "node:util";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { openSessionArchiveDecodedStream } from "../../../../src/config/sessions/archive-compression.js";
 import { normalizeAgentId } from "./config-utils.js";
-import { readRegularFile, statRegularFile } from "./fs-utils.js";
+import { statRegularFile } from "./fs-utils.js";
 import { hashText } from "./hash.js";
 import { createSubsystemLogger, redactSensitiveText } from "./openclaw-runtime-io.js";
 import {
@@ -22,16 +26,16 @@ import {
   isSilentReplyPayloadText,
   isUsageCountedSessionTranscriptFileName,
   loadTranscriptEventsSync,
-  materializeSessionArchiveForRead,
   parseUsageCountedSessionIdFromFileName,
   parseSqliteSessionFileMarker,
+  readTranscriptStatsReadOnlySync,
   readTranscriptStatsSync,
   resolveTranscriptSessionKeyBySessionId,
   resolveSessionTranscriptsDirForAgent,
   stripInboundMetadata,
   stripInternalRuntimeContext,
 } from "./openclaw-runtime-session.js";
-import { retryTransientMemoryRead } from "./read-retry.js";
+import { collectRawSessionText, projectSessionEntryRecord } from "./session-entry-projection.js";
 import { classifySessionMessageOrigin } from "./session-provenance.js";
 import { resolveSessionResetRecallCutoff } from "./session-reset-recall.js";
 import {
@@ -58,6 +62,12 @@ export {
 // This limit applies to content only; the role label adds up to 11 chars.
 const SESSION_EXPORT_CONTENT_WRAP_CHARS = 800;
 const SESSION_ENTRY_PARSE_YIELD_LINES = 250;
+const SESSION_ARCHIVE_DEFAULT_MAX_DECODED_BYTES = 512 * 1024 * 1024;
+const SESSION_ARCHIVE_DEFAULT_MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024;
+const SESSION_ENTRY_DEFAULT_MAX_CONTENT_BYTES = 512 * 1024 * 1024;
+const SESSION_ENTRY_DEFAULT_MAX_JSONL_RECORDS = 5_000_000;
+const SESSION_ENTRY_DEFAULT_MAX_SOURCE_BYTES = 512 * 1024 * 1024;
+const SESSION_ARCHIVE_DEFAULT_MAX_WINDOW_LOG = 27;
 const MAX_DATE_TIMESTAMP_MS = 8_640_000_000_000_000;
 const DIRECT_CRON_PROMPT_RE = /^\[cron:[^\]]+\]\s*/;
 
@@ -97,6 +107,26 @@ export type BuildSessionEntryOptions = {
   storePath?: string;
   /** Activity timestamp for transcript sources that do not have filesystem stats. */
   updatedAtMs?: number;
+  /** Abort before transcript materialization when the source exceeds this byte limit. */
+  maxSourceBytes?: number;
+  /** Abort compressed archive decoding above this expanded-byte limit. */
+  maxDecodedBytes?: number;
+  /** Abort projected content collection above this UTF-8 byte limit. */
+  maxContentBytes?: number;
+  /** Abort when one expanded archive JSONL line exceeds this byte limit. */
+  maxJsonlLineBytes?: number;
+  /** Abort after this many parsed JSONL records. */
+  maxJsonlRecords?: number;
+  /** Maximum zstd decoder windowLog accepted for compressed archives. */
+  maxZstdWindowLog?: number;
+  /** Observe expanded archive bytes as they stream from the decoder. */
+  onArchiveDecodedBytes?: (bytes: number) => void;
+  /** Observe plain-source bytes as they are read from the opened descriptor. */
+  onSourceReadBytes?: (bytes: number) => void;
+  /** Propagate cancellation through archive reads and parse yields. */
+  signal?: AbortSignal;
+  /** Propagate all read/decode/parse failures instead of returning null or skipping malformed JSONL. */
+  failClosed?: boolean;
   /** Override for tests or specialized callers that need a tighter parse yield cadence. */
   parseYieldEveryLines?: number;
   /** Observe persisted messages before memory indexing drops tool-only content. */
@@ -497,26 +527,6 @@ function normalizeSessionText(value: string): string {
     .trim();
 }
 
-function collectRawSessionText(content: unknown): string | null {
-  if (typeof content === "string") {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return null;
-  }
-  const parts: string[] = [];
-  for (const block of content) {
-    if (!block || typeof block !== "object") {
-      continue;
-    }
-    const record = block as { type?: unknown; text?: unknown };
-    if (record.type === "text" && typeof record.text === "string") {
-      parts.push(record.text);
-    }
-  }
-  return parts.length > 0 ? parts.join("\n") : null;
-}
-
 function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
 }
@@ -525,24 +535,27 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
-function splitLongSessionLine(
+function* splitLongSessionLine(
   text: string,
   maxChars: number = SESSION_EXPORT_CONTENT_WRAP_CHARS,
-): string[] {
+): Generator<string> {
   const normalized = text.trim();
   if (!normalized) {
-    return [];
+    return;
   }
   if (normalized.length <= maxChars) {
-    return [normalized];
+    yield normalized;
+    return;
   }
 
-  const segments: string[] = [];
   let cursor = 0;
   while (cursor < normalized.length) {
     const remaining = normalized.length - cursor;
     if (remaining <= maxChars) {
-      segments.push(normalized.slice(cursor).trim());
+      const segment = normalized.slice(cursor).trim();
+      if (segment) {
+        yield segment;
+      }
       break;
     }
 
@@ -562,18 +575,21 @@ function splitLongSessionLine(
     ) {
       splitAt -= 1;
     }
-    segments.push(normalized.slice(cursor, splitAt).trim());
+    const segment = normalized.slice(cursor, splitAt).trim();
+    if (segment) {
+      yield segment;
+    }
     cursor = splitAt;
     while (cursor < normalized.length && normalized[cursor] === " ") {
       cursor += 1;
     }
   }
-
-  return segments.filter(Boolean);
 }
 
-function renderSessionExportLines(label: string, text: string): string[] {
-  return splitLongSessionLine(text).map((segment) => `${label}: ${segment}`);
+function* renderSessionExportLines(label: string, text: string): Generator<string> {
+  for (const segment of splitLongSessionLine(text)) {
+    yield `${label}: ${segment}`;
+  }
 }
 
 /**
@@ -679,6 +695,126 @@ function parseSessionTimestampMs(
   return 0;
 }
 
+class SessionTranscriptSourceLimitError extends Error {
+  constructor(size: number, maxSourceBytes: number) {
+    super(`session transcript source is ${size} bytes, above limit ${maxSourceBytes}`);
+    this.name = "SessionTranscriptSourceLimitError";
+  }
+}
+
+function assertSessionSourceWithinLimit(size: number, maxSourceBytes: number | undefined): void {
+  if (
+    maxSourceBytes !== undefined &&
+    Number.isFinite(maxSourceBytes) &&
+    size > Math.max(0, maxSourceBytes)
+  ) {
+    throw new SessionTranscriptSourceLimitError(size, maxSourceBytes);
+  }
+}
+
+type OpenedSessionFileIdentity = {
+  ctimeNs: bigint;
+  dev: bigint;
+  ino: bigint;
+  mtimeNs: bigint;
+  size: bigint;
+};
+
+function openedSessionFileIdentity(stat: BigIntStats): OpenedSessionFileIdentity {
+  return {
+    ctimeNs: stat.ctimeNs,
+    dev: stat.dev,
+    ino: stat.ino,
+    mtimeNs: stat.mtimeNs,
+    size: stat.size,
+  };
+}
+
+function sameOpenedSessionFileIdentity(
+  left: OpenedSessionFileIdentity,
+  right: OpenedSessionFileIdentity,
+): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+function resolveBoundedEntryLimit(
+  value: number | undefined,
+  fallback: number,
+  name: string,
+): number {
+  const resolved = value ?? fallback;
+  if (!Number.isSafeInteger(resolved) || resolved < 0) {
+    throw new Error(`invalid session transcript ${name} limit`);
+  }
+  return resolved;
+}
+
+async function readPlainSessionFileBounded(params: {
+  filePath: string;
+  maxSourceBytes: number;
+  onReadBytes?: (bytes: number) => void;
+  signal?: AbortSignal;
+}): Promise<{ buffer: Buffer; mtimeMs: number; size: number }> {
+  const handle = await fs.open(params.filePath, "r");
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (!before.isFile()) {
+      throw new Error("session transcript source is not a regular file");
+    }
+    const size = Number(before.size);
+    if (!Number.isSafeInteger(size)) {
+      throw new Error("session transcript source size is not safely representable");
+    }
+    assertSessionSourceWithinLimit(size, params.maxSourceBytes);
+    const openedIdentity = openedSessionFileIdentity(before);
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for (;;) {
+      params.signal?.throwIfAborted();
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, params.maxSourceBytes - totalBytes + 1));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      totalBytes += bytesRead;
+      assertSessionSourceWithinLimit(totalBytes, params.maxSourceBytes);
+      params.onReadBytes?.(bytesRead);
+      chunks.push(chunk.subarray(0, bytesRead));
+    }
+    const descriptorIdentity = openedSessionFileIdentity(await handle.stat({ bigint: true }));
+    const pathIdentity = openedSessionFileIdentity(
+      await fs.stat(params.filePath, { bigint: true }),
+    );
+    if (
+      !sameOpenedSessionFileIdentity(openedIdentity, descriptorIdentity) ||
+      !sameOpenedSessionFileIdentity(openedIdentity, pathIdentity)
+    ) {
+      throw new Error("session transcript source changed while it was being read");
+    }
+    return {
+      buffer: Buffer.concat(chunks, totalBytes),
+      mtimeMs: Number(before.mtimeNs) / 1_000_000,
+      size,
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+function decodePlainSessionUtf8(buffer: Buffer): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+  } catch (error) {
+    throw new Error("plain session transcript is not valid UTF-8", { cause: error });
+  }
+}
+
 function resolveSessionEntryParseYieldLines(opts: BuildSessionEntryOptions): number {
   const configured = opts.parseYieldEveryLines;
   if (typeof configured === "number" && Number.isFinite(configured)) {
@@ -700,22 +836,11 @@ function resolveBuildSessionSqliteIdentity(absPath: string, opts: BuildSessionEn
   return marker && opts.sessionKey ? { ...marker, sessionKey: opts.sessionKey } : marker;
 }
 
-export function statSessionEntrySync(
-  absPath: string,
-  opts: BuildSessionEntryOptions = {},
-): SessionFileState | null {
-  const sqliteIdentity = resolveBuildSessionSqliteIdentity(absPath, opts);
-  if (sqliteIdentity) {
-    const stats = readTranscriptStatsSync({
-      ...sqliteIdentity,
-    });
-    return {
-      absPath,
-      path: sessionPathForSessionIdentity(sqliteIdentity.agentId, sqliteIdentity.sessionId),
-      mtimeMs: opts.updatedAtMs ?? stats.maxSeq,
-      size: stats.sizeBytes,
-    };
-  }
+function resolveAuthoritativeSessionMtimeMs(updatedAtMs: number | undefined): number {
+  return Number.isFinite(updatedAtMs) && (updatedAtMs ?? 0) > 0 ? (updatedAtMs ?? 0) : 0;
+}
+
+function statRegularSessionFileSync(absPath: string): SessionFileState | null {
   try {
     const stat = fsSync.statSync(absPath);
     return stat.isFile()
@@ -731,6 +856,47 @@ export function statSessionEntrySync(
   }
 }
 
+export function statSessionEntrySync(
+  absPath: string,
+  opts: BuildSessionEntryOptions = {},
+): SessionFileState | null {
+  const sqliteIdentity = resolveBuildSessionSqliteIdentity(absPath, opts);
+  if (sqliteIdentity) {
+    const stats = readTranscriptStatsSync({
+      ...sqliteIdentity,
+    });
+    return {
+      absPath,
+      path: sessionPathForSessionIdentity(sqliteIdentity.agentId, sqliteIdentity.sessionId),
+      mtimeMs: resolveAuthoritativeSessionMtimeMs(opts.updatedAtMs),
+      size: stats.sizeBytes,
+    };
+  }
+  return statRegularSessionFileSync(absPath);
+}
+
+export function statSessionEntryReadOnlySync(
+  absPath: string,
+  opts: BuildSessionEntryOptions = {},
+): SessionFileState | null {
+  const sqliteIdentity = resolveBuildSessionSqliteIdentity(absPath, opts);
+  if (sqliteIdentity) {
+    const stats = readTranscriptStatsReadOnlySync({
+      ...sqliteIdentity,
+    });
+    if (!stats) {
+      return null;
+    }
+    return {
+      absPath,
+      path: sessionPathForSessionIdentity(sqliteIdentity.agentId, sqliteIdentity.sessionId),
+      mtimeMs: resolveAuthoritativeSessionMtimeMs(opts.updatedAtMs),
+      size: stats.sizeBytes,
+    };
+  }
+  return statRegularSessionFileSync(absPath);
+}
+
 async function yieldSessionEntryParseIfNeeded(
   lineIndex: number,
   everyLines: number,
@@ -742,19 +908,155 @@ async function yieldSessionEntryParseIfNeeded(
   }
 }
 
+type SessionRecordSource = {
+  jsonlIdx: number;
+  record: unknown;
+};
+
+async function* iterateDecodedArchiveLines(
+  stream: Readable,
+  maxLineBytes: number,
+): AsyncGenerator<string> {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let pending = "";
+  let pendingBytes = 0;
+  const appendPending = (text: string) => {
+    const bytes = Buffer.byteLength(text, "utf8");
+    if (pendingBytes + bytes > maxLineBytes) {
+      throw new Error(`session transcript JSONL line exceeded ${maxLineBytes} bytes`);
+    }
+    pending += text;
+    pendingBytes += bytes;
+  };
+  try {
+    for await (const chunk of stream) {
+      let decoded: string;
+      try {
+        decoded = decoder.decode(chunk as Buffer, { stream: true });
+      } catch (error) {
+        throw new Error("compressed session transcript is not valid UTF-8", { cause: error });
+      }
+      const segments = decoded.split("\n");
+      appendPending(segments[0] ?? "");
+      for (let index = 1; index < segments.length; index += 1) {
+        yield pending;
+        pending = "";
+        pendingBytes = 0;
+        appendPending(segments[index] ?? "");
+      }
+    }
+    try {
+      appendPending(decoder.decode());
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("session transcript JSONL line")) {
+        throw error;
+      }
+      throw new Error("compressed session transcript is not valid UTF-8", { cause: error });
+    }
+    yield pending;
+  } finally {
+    stream.destroy();
+  }
+}
+
+async function* iterateSessionRecordSource(params: {
+  archiveStream: Readable | null;
+  failClosed: boolean;
+  maxJsonlLineBytes: number;
+  raw: string;
+  sqliteRecords: readonly unknown[] | null;
+}): AsyncGenerator<SessionRecordSource> {
+  const parseLine = (line: string, jsonlIdx: number): SessionRecordSource | null => {
+    if (Buffer.byteLength(line, "utf8") > params.maxJsonlLineBytes) {
+      throw new Error(`session transcript JSONL line exceeded ${params.maxJsonlLineBytes} bytes`);
+    }
+    if (!line.trim()) {
+      return null;
+    }
+    try {
+      return { jsonlIdx, record: JSON.parse(line) };
+    } catch (error) {
+      if (params.failClosed) {
+        throw new Error(`malformed session transcript JSONL at line ${jsonlIdx + 1}`, {
+          cause: error,
+        });
+      }
+      return null;
+    }
+  };
+
+  if (params.sqliteRecords) {
+    for (let jsonlIdx = 0; jsonlIdx < params.sqliteRecords.length; jsonlIdx += 1) {
+      yield { jsonlIdx, record: params.sqliteRecords[jsonlIdx] };
+    }
+    return;
+  }
+  if (params.archiveStream) {
+    let jsonlIdx = 0;
+    for await (const line of iterateDecodedArchiveLines(
+      params.archiveStream,
+      params.maxJsonlLineBytes,
+    )) {
+      const parsed = parseLine(line, jsonlIdx);
+      if (parsed) {
+        yield parsed;
+      }
+      jsonlIdx += 1;
+    }
+    return;
+  }
+  for (let jsonlIdx = 0, lineStart = 0; lineStart <= params.raw.length; jsonlIdx += 1) {
+    const newlineIndex = params.raw.indexOf("\n", lineStart);
+    const lineEnd = newlineIndex === -1 ? params.raw.length : newlineIndex;
+    const line = params.raw.slice(lineStart, lineEnd);
+    lineStart = newlineIndex === -1 ? params.raw.length + 1 : newlineIndex + 1;
+    const parsed = parseLine(line, jsonlIdx);
+    if (parsed) {
+      yield parsed;
+    }
+  }
+}
+
 export async function buildSessionEntry(
   absPath: string,
   opts: BuildSessionEntryOptions = {},
 ): Promise<SessionFileEntry | null> {
   try {
+    const maxContentBytes = resolveBoundedEntryLimit(
+      opts.maxContentBytes,
+      SESSION_ENTRY_DEFAULT_MAX_CONTENT_BYTES,
+      "content-byte",
+    );
+    const maxJsonlLineBytes = resolveBoundedEntryLimit(
+      opts.maxJsonlLineBytes,
+      SESSION_ARCHIVE_DEFAULT_MAX_JSONL_LINE_BYTES,
+      "JSONL-line-byte",
+    );
+    const maxJsonlRecords = resolveBoundedEntryLimit(
+      opts.maxJsonlRecords,
+      SESSION_ENTRY_DEFAULT_MAX_JSONL_RECORDS,
+      "JSONL-record",
+    );
+    const maxSourceBytes = resolveBoundedEntryLimit(
+      opts.maxSourceBytes,
+      SESSION_ENTRY_DEFAULT_MAX_SOURCE_BYTES,
+      "source-byte",
+    );
     const sqliteIdentity = resolveBuildSessionSqliteIdentity(absPath, opts);
     const sqliteSource = sqliteIdentity
       ? (() => {
           const stats = readTranscriptStatsSync(sqliteIdentity);
-          const records = loadTranscriptEventsSync(sqliteIdentity);
+          assertSessionSourceWithinLimit(stats.sizeBytes, maxSourceBytes);
+          const records = loadTranscriptEventsSync(sqliteIdentity, {
+            // Observers require original messages and run only after the snapshot closes.
+            projectEvent: opts.onTranscriptMessage ? undefined : projectSessionEntryRecord,
+          });
+          if (records.length > maxJsonlRecords) {
+            throw new Error(`session transcript exceeded ${maxJsonlRecords} JSONL records`);
+          }
           const resetRecallCutoff = resolveSessionResetRecallCutoff(records);
           return {
-            mtimeMs: opts.updatedAtMs ?? stats.maxSeq,
+            mtimeMs: resolveAuthoritativeSessionMtimeMs(opts.updatedAtMs),
             path: sessionPathForSessionIdentity(sqliteIdentity.agentId, sqliteIdentity.sessionId),
             records,
             resetRecallCutoff,
@@ -763,6 +1065,7 @@ export async function buildSessionEntry(
         })()
       : null;
     let raw = "";
+    let archiveStream: Readable | null = null;
     let mtimeMs: number;
     let size: number;
     let memoryPath: string;
@@ -776,6 +1079,7 @@ export async function buildSessionEntry(
         return null;
       }
       const stat = regularFile.stat;
+      assertSessionSourceWithinLimit(stat.size, maxSourceBytes);
       if (shouldSkipTranscriptFileForDreaming(absPath)) {
         return {
           path: sessionPathForFile(absPath),
@@ -790,19 +1094,27 @@ export async function buildSessionEntry(
           sessionKind: opts.sessionKind ?? "unknown",
         };
       }
-      raw = (
-        await retryTransientMemoryRead(
-          () =>
-            readRegularFile({
-              filePath: isUsageCountedSessionArchiveTranscriptPath(absPath)
-                ? materializeSessionArchiveForRead(absPath)
-                : absPath,
-            }),
-          `read session transcript ${absPath}`,
-        )
-      ).buffer.toString("utf-8");
-      mtimeMs = stat.mtimeMs;
-      size = stat.size;
+      if (isUsageCountedSessionArchiveTranscriptPath(absPath) && absPath.endsWith(".zst")) {
+        archiveStream = openSessionArchiveDecodedStream(absPath, {
+          maxCompressedBytes: maxSourceBytes,
+          maxDecodedBytes: opts.maxDecodedBytes ?? SESSION_ARCHIVE_DEFAULT_MAX_DECODED_BYTES,
+          maxWindowLog: opts.maxZstdWindowLog ?? SESSION_ARCHIVE_DEFAULT_MAX_WINDOW_LOG,
+          ...(opts.onArchiveDecodedBytes ? { onDecodedBytes: opts.onArchiveDecodedBytes } : {}),
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        });
+        mtimeMs = stat.mtimeMs;
+        size = stat.size;
+      } else {
+        const source = await readPlainSessionFileBounded({
+          filePath: absPath,
+          maxSourceBytes,
+          ...(opts.onSourceReadBytes ? { onReadBytes: opts.onSourceReadBytes } : {}),
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        });
+        raw = decodePlainSessionUtf8(source.buffer);
+        mtimeMs = source.mtimeMs;
+        size = source.size;
+      }
       memoryPath = sessionPathForFile(absPath);
     }
     const collected: string[] = [];
@@ -841,31 +1153,23 @@ export async function buildSessionEntry(
     let insideHeartbeatTurn = false;
     let insideRecalledMemoryTurn = false;
     let turnOrigin: MemoryOriginClass = "untrusted";
+    let collectedContentBytes = 0;
+    let parsedRecords = 0;
     // SQLite is fully snapshotted before yielding or invoking observers. Archives
     // retain raw line ordinals, including blank and malformed JSONL entries.
-    for (
-      let jsonlIdx = 0, lineStart = 0;
-      sqliteSource ? jsonlIdx < sqliteSource.records.length : lineStart <= raw.length;
-      jsonlIdx++
-    ) {
-      await yieldSessionEntryParseIfNeeded(jsonlIdx, parseYieldEveryLines);
-      let record: unknown;
-      if (sqliteSource) {
-        record = sqliteSource.records[jsonlIdx];
-      } else {
-        const newlineIndex = raw.indexOf("\n", lineStart);
-        const lineEnd = newlineIndex === -1 ? raw.length : newlineIndex;
-        const line = raw.slice(lineStart, lineEnd);
-        lineStart = newlineIndex === -1 ? raw.length + 1 : newlineIndex + 1;
-        if (!line.trim()) {
-          continue;
-        }
-        try {
-          record = JSON.parse(line);
-        } catch {
-          continue;
-        }
+    for await (const { jsonlIdx, record } of iterateSessionRecordSource({
+      archiveStream,
+      failClosed: opts.failClosed === true,
+      maxJsonlLineBytes,
+      raw,
+      sqliteRecords: sqliteSource?.records ?? null,
+    })) {
+      opts.signal?.throwIfAborted();
+      parsedRecords += 1;
+      if (parsedRecords > maxJsonlRecords) {
+        throw new Error(`session transcript exceeded ${maxJsonlRecords} JSONL records`);
       }
+      await yieldSessionEntryParseIfNeeded(jsonlIdx, parseYieldEveryLines);
       const identifiesDreamingNarrative =
         !generatedByDreamingNarrative && isDreamingNarrativeGeneratedRecord(record);
       const identifiesCronRun =
@@ -879,6 +1183,7 @@ export async function buildSessionEntry(
         lineMap.length = 0;
         messageTimestampsMs.length = 0;
         lineProvenance.length = 0;
+        collectedContentBytes = 0;
       }
       if (
         !record ||
@@ -938,16 +1243,25 @@ export async function buildSessionEntry(
       }
       const safe = redactSensitiveText(text, { mode: "tools" });
       const label = message.role === "user" ? "User" : "Assistant";
-      const renderedLines = renderSessionExportLines(label, safe);
       const memoryProvenance: MemoryEntryProvenance = {
         originClass: classifySessionMessageOrigin(message, turnOrigin),
         sessionKind,
         observedAt: Math.max(0, Math.floor(timestampMs || mtimeMs)),
       };
-      collected.push(...renderedLines);
-      lineMap.push(...renderedLines.map(() => jsonlIdx + 1));
-      messageTimestampsMs.push(...renderedLines.map(() => timestampMs));
-      lineProvenance.push(...renderedLines.map(() => memoryProvenance));
+      for (const renderedLine of renderSessionExportLines(label, safe)) {
+        const projectedBytes =
+          collectedContentBytes +
+          (collected.length > 0 ? 1 : 0) +
+          Buffer.byteLength(renderedLine, "utf8");
+        if (projectedBytes > maxContentBytes) {
+          throw new Error(`session transcript content exceeded ${maxContentBytes} bytes`);
+        }
+        collectedContentBytes = projectedBytes;
+        collected.push(renderedLine);
+        lineMap.push(jsonlIdx + 1);
+        messageTimestampsMs.push(timestampMs);
+        lineProvenance.push(memoryProvenance);
+      }
     }
     const content = collected.join("\n");
     const entry: SessionFileEntry = {
@@ -982,6 +1296,9 @@ export async function buildSessionEntry(
     });
     return entry;
   } catch (err) {
+    if (opts.failClosed || err instanceof SessionTranscriptSourceLimitError) {
+      throw err;
+    }
     void logSessionFileReadFailure(absPath, err);
     return null;
   }

@@ -39,10 +39,17 @@ export type BuildQmdSqliteSessionPartsOptions = {
   generatedByDreamingNarrative?: boolean;
   generatedByCronRun?: boolean;
   sessionKind?: MemorySessionKind;
+  /** Abort projected content collection above this UTF-8 byte limit. */
+  maxContentBytes?: number;
+  /** Abort after this many raw transcript records. */
+  maxJsonlRecords?: number;
   maxPartBytes?: number;
+  /** Abort before raw-delta traversal when the transcript source exceeds this byte limit. */
+  maxSourceBytes?: number;
   rawPageMaxBytes?: number;
   rawPageMaxEvents?: number;
   parseYieldEveryLines?: number;
+  signal?: AbortSignal;
   onTranscriptMessage?: (message: unknown, observedAt: number) => void;
 };
 
@@ -243,6 +250,7 @@ export async function* buildQmdSqliteSessionParts(
   absPath: string,
   opts: BuildQmdSqliteSessionPartsOptions,
 ): AsyncGenerator<QmdSqliteSessionPart> {
+  opts.signal?.throwIfAborted();
   const sessionKey =
     opts.sessionKey ??
     resolveTranscriptSessionKeyBySessionId({
@@ -263,9 +271,24 @@ export async function* buildQmdSqliteSessionParts(
     sessionKey,
     storePath: opts.storePath,
   });
+  opts.signal?.throwIfAborted();
+  if (
+    opts.maxSourceBytes !== undefined &&
+    Number.isFinite(opts.maxSourceBytes) &&
+    stats.sizeBytes > Math.max(0, opts.maxSourceBytes)
+  ) {
+    throw new Error(
+      `SQLite session transcript source is ${stats.sizeBytes} bytes, above limit ${opts.maxSourceBytes}`,
+    );
+  }
   const mtimeMs = opts.updatedAtMs ?? stats.maxSeq;
   const memoryPath = sessionPathForSessionIdentity(opts.agentId, opts.sessionId);
   const sessionKind = opts.sessionKind ?? "unknown";
+  const maxContentBytes = normalizePositiveInteger(
+    opts.maxContentBytes,
+    DEFAULT_PART_MAX_BYTES * 128,
+  );
+  const maxJsonlRecords = normalizePositiveInteger(opts.maxJsonlRecords, 500_000);
   const maxPartBytes = normalizePositiveInteger(opts.maxPartBytes, DEFAULT_PART_MAX_BYTES);
   const rawPageMaxBytes = Math.min(
     MAX_RAW_PAGE_BYTES,
@@ -289,6 +312,19 @@ export async function* buildQmdSqliteSessionParts(
   let insideRecalledMemoryTurn = false;
   let turnOrigin: MemoryOriginClass = "untrusted";
   let visitedRecords = 0;
+  let traversedSourceBytes = 0;
+  let totalContentBytes = 0;
+  let totalContentLines = 0;
+  const admittedSourceBytes = Math.min(
+    stats.sizeBytes,
+    opts.maxSourceBytes !== undefined && Number.isFinite(opts.maxSourceBytes)
+      ? Math.max(0, Math.floor(opts.maxSourceBytes))
+      : stats.sizeBytes,
+  );
+  // Raw pages count one trailing newline per record; stats count only JSONL
+  // separators. Normalize the single whole-generation trailing newline here.
+  const traversalExceedsAdmission = (serializedBytes: number): boolean =>
+    Math.max(0, serializedBytes - 1) > admittedSourceBytes;
 
   const flushPart = (): QmdSqliteSessionPart | null => {
     if (collected.length === 0) {
@@ -330,6 +366,7 @@ export async function* buildQmdSqliteSessionParts(
   };
 
   if (generatedByDreamingNarrative || generatedByCronRun) {
+    opts.signal?.throwIfAborted();
     yield {
       path: memoryPath,
       absPath,
@@ -349,17 +386,25 @@ export async function* buildQmdSqliteSessionParts(
   }
 
   let cursor: string | undefined;
-  let reachedFrontier = stats.maxSeq < 0;
+  let reachedFrontier = stats.maxSeq < 0 || stats.eventCount === 0;
   while (!reachedFrontier) {
+    opts.signal?.throwIfAborted();
+    const remainingRecords = stats.eventCount - visitedRecords;
+    if (remainingRecords <= 0) {
+      break;
+    }
+    const remainingSourceBytes = Math.max(1, admittedSourceBytes + 1 - traversedSourceBytes);
+    const pageMaxBytes = Math.min(rawPageMaxBytes, remainingSourceBytes);
     let page = await readSessionTranscriptRawDelta({
       agentId: opts.agentId,
       sessionId: opts.sessionId,
       sessionKey,
       storePath: opts.storePath,
       ...(cursor !== undefined ? { cursor } : {}),
-      maxBytes: rawPageMaxBytes,
-      maxEvents: rawPageMaxEvents,
+      maxBytes: pageMaxBytes,
+      maxEvents: Math.min(rawPageMaxEvents, remainingRecords),
     });
+    opts.signal?.throwIfAborted();
     if (page.kind === "missing") {
       if (stats.eventCount > 0) {
         throw new Error(
@@ -377,15 +422,21 @@ export async function* buildQmdSqliteSessionParts(
           `SQLite transcript event requires ${page.requiredBytes} bytes, above the ${MAX_RAW_PAGE_BYTES}-byte lossless QMD page ceiling`,
         );
       }
+      if (traversalExceedsAdmission(traversedSourceBytes + page.requiredBytes)) {
+        throw new Error(
+          `SQLite session transcript traversal exceeded admitted ${admittedSourceBytes} source bytes`,
+        );
+      }
       page = await readSessionTranscriptRawDelta({
         agentId: opts.agentId,
         sessionId: opts.sessionId,
         sessionKey,
         storePath: opts.storePath,
         ...(cursor !== undefined ? { cursor } : {}),
-        maxBytes: Math.max(rawPageMaxBytes, page.requiredBytes),
+        maxBytes: Math.max(pageMaxBytes, page.requiredBytes),
         maxEvents: 1,
       });
+      opts.signal?.throwIfAborted();
       if (page.kind === "missing") {
         return;
       }
@@ -398,15 +449,28 @@ export async function* buildQmdSqliteSessionParts(
         `SQLite transcript ${opts.sessionId} returned an empty raw-delta page with more data pending`,
       );
     }
+    traversedSourceBytes += page.serializedBytes;
+    if (traversalExceedsAdmission(traversedSourceBytes)) {
+      throw new Error(
+        `SQLite session transcript traversal exceeded admitted ${admittedSourceBytes} source bytes`,
+      );
+    }
+    if (page.events.length > remainingRecords) {
+      throw new QmdSessionTranscriptGenerationChangedError("initial_frontier_exceeded");
+    }
 
     cursor = page.cursor;
     for (const row of page.events) {
+      opts.signal?.throwIfAborted();
       if (row.seq > stats.maxSeq) {
-        reachedFrontier = true;
-        break;
+        throw new QmdSessionTranscriptGenerationChangedError("initial_frontier_changed");
       }
       visitedRecords += 1;
+      if (visitedRecords > maxJsonlRecords) {
+        throw new Error(`SQLite session transcript exceeded ${maxJsonlRecords} JSONL records`);
+      }
       await yieldIfNeeded(visitedRecords, parseYieldEveryLines);
+      opts.signal?.throwIfAborted();
       const record = row.event;
       if (
         !record ||
@@ -436,6 +500,7 @@ export async function* buildQmdSqliteSessionParts(
 
       const timestampMs = parseSessionTimestampMs(record as { timestamp?: unknown }, message);
       opts.onTranscriptMessage?.(message, Math.max(0, Math.floor(timestampMs || mtimeMs)));
+      opts.signal?.throwIfAborted();
       const inputProvenance = message.provenance as
         | { kind?: unknown; sourceTool?: unknown }
         | undefined;
@@ -485,11 +550,17 @@ export async function* buildQmdSqliteSessionParts(
         observedAt: Math.max(0, Math.floor(timestampMs || mtimeMs)),
       };
       for (const line of renderedLines) {
+        const contentSeparatorBytes = totalContentLines > 0 ? 1 : 0;
+        const contentLineBytes = Buffer.byteLength(line, "utf8") + contentSeparatorBytes;
+        if (totalContentBytes + contentLineBytes > maxContentBytes) {
+          throw new Error(`SQLite session transcript content exceeded ${maxContentBytes} bytes`);
+        }
         const separatorBytes = collected.length > 0 ? 1 : 0;
         const lineBytes = Buffer.byteLength(line, "utf8") + separatorBytes;
         if (collected.length > 0 && partBytes + lineBytes > maxPartBytes) {
           const part = flushPart();
           if (part) {
+            opts.signal?.throwIfAborted();
             yield part;
           }
         }
@@ -499,20 +570,27 @@ export async function* buildQmdSqliteSessionParts(
         messageTimestampsMs.push(timestampMs);
         lineProvenance.push(memoryProvenance);
         partBytes += Buffer.byteLength(line, "utf8") + nextSeparatorBytes;
+        totalContentBytes += contentLineBytes;
+        totalContentLines += 1;
         firstSeq ??= row.seq;
         lastSeq = row.seq;
       }
-      if (row.seq >= stats.maxSeq) {
+      if (row.seq >= stats.maxSeq || visitedRecords >= stats.eventCount) {
         reachedFrontier = true;
       }
     }
 
-    if (!page.hasMore) {
-      break;
+    if (!page.hasMore && !reachedFrontier) {
+      throw new QmdSessionTranscriptGenerationChangedError("initial_frontier_missing");
     }
   }
 
+  if (visitedRecords !== stats.eventCount) {
+    throw new QmdSessionTranscriptGenerationChangedError("initial_frontier_mismatch");
+  }
+
   if (cursor !== undefined) {
+    opts.signal?.throwIfAborted();
     const verification = await readSessionTranscriptRawDelta({
       agentId: opts.agentId,
       sessionId: opts.sessionId,
@@ -522,12 +600,14 @@ export async function* buildQmdSqliteSessionParts(
       maxBytes: 1,
       maxEvents: 1,
     });
+    opts.signal?.throwIfAborted();
     if (verification.kind === "reset") {
       throw new QmdSessionTranscriptGenerationChangedError(verification.reason);
     }
   }
 
   const finalPart = flushPart();
+  opts.signal?.throwIfAborted();
   if (finalPart) {
     yield finalPart;
     return;

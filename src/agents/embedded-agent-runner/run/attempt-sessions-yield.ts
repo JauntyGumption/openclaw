@@ -154,7 +154,7 @@ export async function persistSessionsYieldContextMessage(
 export function stripSessionsYieldArtifacts(activeSession: {
   messages: AgentMessage[];
   agent: { state: { messages: AgentMessage[] } };
-  sessionManager: Pick<SessionManager, "removeTrailingEntries">;
+  sessionManager: Pick<SessionManager, "rewindTrailingEntries">;
 }) {
   const strippedMessages = activeSession.messages.slice();
 
@@ -183,7 +183,7 @@ export function stripSessionsYieldArtifacts(activeSession: {
   let remainingAssistantCount = removedMessages.filter(
     (message) => message.role === "assistant",
   ).length;
-  activeSession.sessionManager.removeTrailingEntries(
+  activeSession.sessionManager.rewindTrailingEntries(
     (entry) => {
       if (
         entry.type === "custom_message" &&

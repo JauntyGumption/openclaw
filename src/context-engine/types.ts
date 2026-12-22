@@ -109,10 +109,18 @@ export type ContextEngineRuntimeSettings = {
   };
 };
 
+export type CompactionDeferredMaintenance = {
+  kind: "session_transcript_projection";
+  reason: "rebuilding";
+  sessionId: string;
+};
+
 export type CompactResult = {
   ok: boolean;
   compacted: boolean;
   reason?: string;
+  /** Closed, machine-readable maintenance state that the host may wait on and retry once. */
+  deferredMaintenance?: CompactionDeferredMaintenance;
   result?: {
     summary?: string;
     firstKeptEntryId?: string;

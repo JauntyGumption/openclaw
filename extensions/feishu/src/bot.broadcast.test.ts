@@ -121,6 +121,7 @@ function createIngressLifecycle() {
     onAdopted: calls.adopted,
     onDeferred: calls.deferred,
     onDeferredHeartbeat: calls.deferredHeartbeat,
+    deferredHeartbeatIntervalMs: 45,
     onAdoptionFinalizing: calls.finalizing,
     onAbandoned: calls.abandoned,
   };
@@ -954,7 +955,11 @@ describe("broadcast dispatch", () => {
     let deferredLifecycle:
       | Pick<
           FeishuIngressLifecycle,
-          "onAdopted" | "onDeferred" | "onDeferredHeartbeat" | "onAbandoned"
+          | "onAdopted"
+          | "onDeferred"
+          | "onDeferredHeartbeat"
+          | "deferredHeartbeatIntervalMs"
+          | "onAbandoned"
         >
       | undefined;
     mockDispatchReply.mockImplementation(async ({ ctx, replyOptions }) => {
@@ -981,6 +986,7 @@ describe("broadcast dispatch", () => {
 
     expect(transport.calls.deferred).toHaveBeenCalledTimes(1);
     expect(transport.calls.adopted).not.toHaveBeenCalled();
+    expect(deferredLifecycle?.deferredHeartbeatIntervalMs).toBe(45);
     deferredLifecycle?.onDeferredHeartbeat?.();
     expect(transport.calls.deferredHeartbeat).toHaveBeenCalledOnce();
     expect(broadcastClaim.commit).not.toHaveBeenCalled();

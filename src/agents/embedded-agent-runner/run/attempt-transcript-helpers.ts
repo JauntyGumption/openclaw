@@ -42,7 +42,7 @@ export function removeTrailingMidTurnPrecheckAssistantError(params: {
   }
 
   const removedPersistedError =
-    params.sessionManager.removeTrailingEntries(
+    params.sessionManager.rewindTrailingEntries(
       (entry) => entry.type === "message" && isMidTurnPrecheckAssistantError(entry.message),
       {
         preserveTrailing: (entry) =>
@@ -68,7 +68,7 @@ export function normalizeCompactionRecoveryTranscriptTail(params: {
 
   // This is the single recovery owner for compaction exits that hand control
   // back to a continuation. AgentCore rejects assistant tails before providers run.
-  const removedEntries = params.sessionManager.removeTrailingEntries(
+  const removedEntries = params.sessionManager.rewindTrailingEntries(
     (entry) => entry.type === "message" && !canContinueFromMessage(entry.message),
     {
       preserveTrailing: (entry) =>

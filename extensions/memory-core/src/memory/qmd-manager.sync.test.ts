@@ -327,6 +327,7 @@ describe("QmdMemoryManager synchronization and startup", () => {
     });
 
     const { manager } = await createManager({ mode: "full" });
+    await waitUntil(() => releaseUpdate !== null);
     (
       releaseUpdate ??
       (() => {
@@ -486,7 +487,12 @@ describe("QmdMemoryManager synchronization and startup", () => {
 
     spawnMock.mockImplementation((_cmd: string, args: string[]) => {
       if (args[0] === "collection" && args[1] === "list") {
-        return createMockChild({ autoClose: false });
+        const child = createMockChild({ autoClose: false });
+        child.kill = vi.fn(() => {
+          queueMicrotask(() => child.closeWith(null));
+          return true;
+        });
+        return child;
       }
       return createMockChild();
     });

@@ -31,7 +31,11 @@ import {
   QmdDocumentResolver,
   type QmdCollectionRoot as CollectionRoot,
 } from "./qmd-document-resolver.js";
-import { buildQmdProcessPath, MAX_QMD_OUTPUT_CHARS } from "./qmd-manager-helpers.js";
+import {
+  buildQmdProcessPath,
+  MAX_QMD_OUTPUT_CHARS,
+  resolveQmdStoreLeaseKey,
+} from "./qmd-manager-helpers.js";
 import type {
   QmdRuntimeCollectionValidationCacheContext,
   QmdRuntimeManagedCollection,
@@ -93,6 +97,7 @@ export abstract class QmdManagerBase {
   protected resolveCloseSignal!: () => void;
   protected readonly closeAbortController = new AbortController();
   protected qmdRuntimeIdentityPromise: Promise<string> | null = null;
+  protected qmdStoreLeaseKeyPromise: Promise<string> | null = null;
   protected db: SqliteDatabase | null = null;
   protected lastUpdateAt: number | null = null;
   protected lastEmbedAt: number | null = null;
@@ -462,6 +467,11 @@ export abstract class QmdManagerBase {
     opts?: { timeoutMs?: number; discardOutput?: boolean; signal?: AbortSignal },
   ): Promise<{ stdout: string; stderr: string }> {
     return await this.commands.run(args, opts);
+  }
+
+  protected resolveQmdStoreLeaseKey(): Promise<string> {
+    this.qmdStoreLeaseKeyPromise ??= resolveQmdStoreLeaseKey(this.indexPath);
+    return this.qmdStoreLeaseKeyPromise;
   }
 
   protected async withManagerOperation<T>(run: () => Promise<T>): Promise<T> {

@@ -1,7 +1,6 @@
-import {
-  loadSessionEntry,
-  type SessionTranscriptRuntimeTarget,
-} from "../../../config/sessions/session-accessor.js";
+import { loadSessionEntry } from "../../../config/sessions/session-accessor.js";
+import { isSessionTranscriptProjectionUnavailableError } from "../../../config/sessions/session-transcript-projection-error.js";
+import { waitForSessionTranscriptProjection } from "../../../config/sessions/session-transcript-reconcile.js";
 import {
   withOwnedSessionTranscriptWrites,
   SessionTranscriptWriterClaimReboundError,
@@ -25,6 +24,7 @@ import {
   compactContextEngineWithSafetyTimeout,
   resolveCompactionTimeoutMs,
 } from "../compaction-safety-timeout.js";
+import { resolveCompactionSessionContextLimits } from "../compaction-session-context-limits.js";
 import {
   acceptCompactionSuccessor,
   resolveContextEngineCompactionSuccessor,
@@ -44,6 +44,8 @@ import type { EmbeddedRunAttemptResult } from "./types.js";
 type ContextEngine = Awaited<ReturnType<typeof resolveContextEngine>>;
 type SessionPromptState = ReturnType<typeof createEmbeddedRunSessionPromptState>;
 type CompactionResult = Awaited<ReturnType<ContextEngine["compact"]>>;
+
+const PROJECTION_REBUILD_WAIT_TIMEOUT_MS = 30 * 60_000;
 
 export type EmbeddedRunCompactionRecoveryInput = {
   runParams: RunEmbeddedAgentParams;
@@ -97,6 +99,8 @@ export type EmbeddedRunCompactionRecoveryInput = {
   >["prepareRecoverySession"];
   prepareCompactedTranscriptRetry: (assertActive: () => void) => Promise<void>;
   armPostCompactionGuard: () => void;
+  withGlobalCapacityYielded: <T>(wait: () => Promise<T>) => Promise<T>;
+  waitForProjection?: typeof waitForSessionTranscriptProjection;
   usageAccumulator: UsageAccumulator;
 };
 
@@ -213,9 +217,9 @@ export async function compactEmbeddedRunForRecovery(
     runtimeSettings,
   };
   let result: CompactionResult;
-  try {
-    const compact = bindContextEngineCompaction(input.contextEngine);
-    result = await compactContextEngineWithSafetyTimeout(
+  const compact = bindContextEngineCompaction(input.contextEngine);
+  const invokeCompaction = () =>
+    compactContextEngineWithSafetyTimeout(
       {
         info: input.contextEngine.info,
         compact: inheritRuntimeCompactionDelegate(compact, (backendParams) =>
@@ -224,6 +228,26 @@ export async function compactEmbeddedRunForRecovery(
             // Attach private facts to the object the delegate actually receives.
             if (backendParams.runtimeContext) {
               attachCompactionAccountingRecorder(backendParams.runtimeContext, {
+                memoryTranscript: owner.sessionManager
+                  ? {
+                      sessionManager: owner.sessionManager,
+                      sessionTarget: activeSession.target,
+                      assertActive: () => {
+                        backendParams.abortSignal?.throwIfAborted();
+                        owner.assertActive();
+                      },
+                    }
+                  : undefined,
+                durableTranscript: owner.durableSessionManager
+                  ? {
+                      sessionManager: owner.durableSessionManager,
+                      sessionTarget: activeSession.target,
+                      assertActive: () => {
+                        backendParams.abortSignal?.throwIfAborted();
+                        owner.assertActive();
+                      },
+                    }
+                  : undefined,
                 recordUsage: (usage) => mergeUsageIntoAccumulator(input.usageAccumulator, usage),
                 recordCompaction: (tokensAfter) => {
                   observedCompactions += 1;
@@ -239,14 +263,94 @@ export async function compactEmbeddedRunForRecovery(
       resolveCompactionTimeoutMs(runParams.config),
       runParams.abortSignal,
     );
-  } catch (error) {
+  const recoverableFailure = (error: unknown): CompactionResult => {
     // Only a live owner's backend failure is recoverable. Caller cancellation,
     // replacement, and claim loss must never become a truncation/retry request.
+    runParams.abortSignal?.throwIfAborted();
     owner.assertActive();
     log.warn(
       `contextEngine.compact() threw during ${reason} for ${input.provider}/${input.modelId}: ${String(error)}`,
     );
-    result = { ok: false, compacted: false, reason: String(error) };
+    return { ok: false, compacted: false, reason: String(error) };
+  };
+  const isProjectionRebuildForActiveSession = (candidate: CompactionResult) => {
+    const maintenance = candidate.deferredMaintenance;
+    return (
+      observedCompactions === 0 &&
+      maintenance?.kind === "session_transcript_projection" &&
+      maintenance.reason === "rebuilding" &&
+      maintenance.sessionId === activeSession.id
+    );
+  };
+  let waitForProjection: boolean;
+  try {
+    result = await invokeCompaction();
+    waitForProjection = isProjectionRebuildForActiveSession(result);
+  } catch (error) {
+    const projectionUnavailable =
+      observedCompactions === 0 &&
+      isSessionTranscriptProjectionUnavailableError(error) &&
+      error.sessionId === activeSession.id;
+    waitForProjection = projectionUnavailable;
+    if (projectionUnavailable) {
+      result = {
+        ok: false,
+        compacted: false,
+        reason: error.message,
+        deferredMaintenance: {
+          kind: "session_transcript_projection",
+          reason: "rebuilding",
+          sessionId: error.sessionId,
+        },
+      };
+    } else {
+      result = recoverableFailure(error);
+    }
+  }
+  if (waitForProjection) {
+    runParams.abortSignal?.throwIfAborted();
+    owner.assertActive();
+    log.info(
+      `session transcript projection is rebuilding during ${reason}; waiting outside global capacity before one retry sessionId=${activeSession.id}`,
+    );
+    const timeoutController = new AbortController();
+    const timeoutError = new Error(
+      `Session transcript projection did not become ready within ${PROJECTION_REBUILD_WAIT_TIMEOUT_MS}ms`,
+    );
+    timeoutError.name = "TimeoutError";
+    const timeoutHandle = setTimeout(
+      () => timeoutController.abort(timeoutError),
+      PROJECTION_REBUILD_WAIT_TIMEOUT_MS,
+    );
+    timeoutHandle.unref?.();
+    const waitSignal = runParams.abortSignal
+      ? AbortSignal.any([runParams.abortSignal, timeoutController.signal])
+      : timeoutController.signal;
+    let projectionReady = false;
+    try {
+      await input.withGlobalCapacityYielded(() =>
+        (input.waitForProjection ?? waitForSessionTranscriptProjection)(
+          activeSession.target,
+          waitSignal,
+        ),
+      );
+      projectionReady = true;
+    } catch (waitError) {
+      runParams.abortSignal?.throwIfAborted();
+      owner.assertActive();
+      result = recoverableFailure(waitError);
+    } finally {
+      clearTimeout(timeoutHandle);
+    }
+    if (projectionReady) {
+      runParams.abortSignal?.throwIfAborted();
+      owner.assertActive();
+      try {
+        result = await invokeCompaction();
+      } catch (retryError) {
+        result = recoverableFailure(retryError);
+      }
+    }
   }
   if (observedCompactions > 0 && !result.compacted) {
     // Post-commit failure is not an unperformed compaction. Retry the observed
@@ -280,9 +384,16 @@ export async function compactEmbeddedRunForRecovery(
     });
   }
   owner.assertActive();
-  const previousSessionId = result.compacted
-    ? await input.adoptCompactionTranscript(result, sameTarget ? undefined : recordTokensAfter)
-    : undefined;
+  // Stock compaction already updated this exact buffer; resolving its unchanged
+  // portable identity would unnecessarily consult a borrowed durable session.
+  const retainMemoryTranscript =
+    owner.sessionManager &&
+    sameTarget &&
+    (target?.threadId === undefined || target.threadId === activeSession.target.threadId);
+  const previousSessionId =
+    result.compacted && !retainMemoryTranscript
+      ? await input.adoptCompactionTranscript(result, sameTarget ? undefined : recordTokensAfter)
+      : undefined;
   input.assertRecoveryActive();
   return { result, runtimeContext, runtimeSettings, previousSessionId };
 }
@@ -302,6 +413,10 @@ export function createEmbeddedRunCompactionRuntime(input: {
   const runId = params.runId;
   const memoryManager =
     params.sessionManager && !params.sessionManager.getSessionTarget()
+      ? params.sessionManager
+      : undefined;
+  const durableManager =
+    params.sessionManager && params.sessionManager.getSessionTarget()
       ? params.sessionManager
       : undefined;
   const detached = params.sessionPersistence === "detached";
@@ -342,7 +457,7 @@ export function createEmbeddedRunCompactionRuntime(input: {
     }
   };
   const assertRecoveryActive = () => assertRecoveryTarget(sessionPromptState.sessionTarget);
-  const getPreparedTarget = (): SessionTranscriptRuntimeTarget => {
+  const getPreparedTarget = () => {
     const target = sessionPromptState.sessionTarget;
     if (!target?.agentId || !target.sessionKey || !target.storePath) {
       throw new Error("compaction recovery requires a complete transcript target");
@@ -361,6 +476,16 @@ export function createEmbeddedRunCompactionRuntime(input: {
     const sessionFile = sessionPromptState.sessionFile;
     const writerFence = sessionPromptState.sessionWriterFence;
     const target = { ...getPreparedTarget(), ...writerFence };
+    const durableManagerTarget = durableManager?.getSessionTarget();
+    const durableSessionManager =
+      durableManager &&
+      durableManagerTarget &&
+      durableManagerTarget.agentId === target.agentId &&
+      durableManagerTarget.sessionId === sessionId &&
+      durableManagerTarget.sessionKey === target.sessionKey &&
+      durableManagerTarget.storePath === target.storePath
+        ? durableManager
+        : undefined;
     const assertActive = () => {
       assertRecoveryTarget(target, sessionId, writerFence);
       const current = sessionPromptState.sessionTarget;
@@ -376,6 +501,8 @@ export function createEmbeddedRunCompactionRuntime(input: {
     };
     return {
       session: { id: sessionId, file: sessionFile, target },
+      ...(memoryManager ? { sessionManager: memoryManager } : {}),
+      ...(durableSessionManager ? { durableSessionManager } : {}),
       assertActive,
       withTranscriptWrites: <T>(signal: AbortSignal | undefined, run: () => Promise<T>) => {
         const assertInvocationActive = () => {
@@ -407,8 +534,14 @@ export function createEmbeddedRunCompactionRuntime(input: {
   const prepareRecoverySession = () => {
     const owner = prepareRecoveryOwner();
     const sessionManager =
-      memoryManager ??
-      (detached ? undefined : SessionManager.open(owner.session.target, params.workspaceDir));
+      owner.sessionManager ??
+      owner.durableSessionManager ??
+      (detached
+        ? undefined
+        : SessionManager.openBounded(owner.session.target, {
+            ...resolveCompactionSessionContextLimits(),
+            cwd: params.workspaceDir,
+          }));
     return {
       sessionManager,
       assertActive: owner.assertActive,
@@ -417,7 +550,12 @@ export function createEmbeddedRunCompactionRuntime(input: {
           if (!sessionManager) {
             throw new Error("detached recovery has no caller-owned transcript to rewrite");
           }
-          sessionManager.reloadPersistedTranscript();
+          // A matching caller-owned manager is already the authoritative live
+          // buffer. Reopening/reloading it here can rematerialize the full
+          // durable transcript during overflow recovery.
+          if (!owner.sessionManager && !owner.durableSessionManager) {
+            sessionManager.reloadPersistedTranscript();
+          }
           return await operation();
         }),
     };

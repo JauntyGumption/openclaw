@@ -302,7 +302,7 @@ describe("QmdMemoryManager maintenance and leases", () => {
     const second = await createManager({ mode: "status" });
     withLeaseMock.mockClear();
     const firstSync = first.manager.sync({ reason: "manual", force: true });
-    await vi.advanceTimersByTimeAsync(0);
+    await waitUntil(() => embedChildren.length === 1);
     expect(embedChildren).toHaveLength(1);
     const [leaseOptions, leaseTask] = firstEmbedLeaseCall();
     expect(leaseOptions).toMatchObject({
@@ -319,7 +319,7 @@ describe("QmdMemoryManager maintenance and leases", () => {
     expect(embedChildren).toHaveLength(1);
 
     embedChildren[0]?.closeWith(0);
-    await vi.advanceTimersByTimeAsync(0);
+    await waitUntil(() => embedChildren.length === 2);
     expect(embedChildren).toHaveLength(2);
 
     embedChildren[1]?.closeWith(0);
@@ -381,8 +381,8 @@ describe("QmdMemoryManager maintenance and leases", () => {
     const [leaseOptions, leaseTask] = firstWriteLeaseCall();
     expect(leaseOptions).toMatchObject({
       namespace: "qmd",
-      key: "write",
-      database: { scope: "agent", agentId },
+      key: expect.stringMatching(/^store:[a-f0-9]{64}$/),
+      database: { scope: "shared" },
     });
     expect(leaseOptions.leaseMs).toBeGreaterThanOrEqual(5 * 60 * 1000);
     expect(leaseOptions.waitMs).toBeGreaterThanOrEqual(5 * 60 * 1000);
@@ -444,7 +444,11 @@ describe("QmdMemoryManager maintenance and leases", () => {
           signal: options.signal ?? new AbortController().signal,
           assertOwned: vi.fn(),
         });
-        if (rejectAfterCallback && options.database.scope === "agent") {
+        if (
+          rejectAfterCallback &&
+          options.database.scope === "shared" &&
+          options.key.startsWith("store:")
+        ) {
           throw leaseLost;
         }
         return result as T;
@@ -588,7 +592,11 @@ describe("QmdMemoryManager maintenance and leases", () => {
           options: PluginStateLeaseOptions,
           run: (lease: PluginStateLeaseContext) => Promise<T>,
         ) => {
-          if (options.database.scope === "shared" && !releaseFirstEmbed) {
+          if (
+            options.database.scope === "shared" &&
+            options.key === "embed" &&
+            !releaseFirstEmbed
+          ) {
             resolve();
             await new Promise<void>((release) => {
               releaseFirstEmbed = release;

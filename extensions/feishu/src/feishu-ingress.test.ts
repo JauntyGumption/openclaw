@@ -65,6 +65,7 @@ function createLifecycle() {
   const calls = {
     adopted: vi.fn(async () => {}),
     deferred: vi.fn(),
+    deferredHeartbeat: vi.fn(),
     finalizing: vi.fn(),
     abandoned: vi.fn(async () => {}),
   };
@@ -72,6 +73,8 @@ function createLifecycle() {
     abortSignal: new AbortController().signal,
     onAdopted: calls.adopted,
     onDeferred: calls.deferred,
+    onDeferredHeartbeat: calls.deferredHeartbeat,
+    deferredHeartbeatIntervalMs: 45,
     onAdoptionFinalizing: calls.finalizing,
     onAbandoned: calls.abandoned,
   };
@@ -511,9 +514,12 @@ describe("Feishu durable ingress", () => {
       { lifecycle: transport.lifecycle },
     ]);
 
+    expect(lifecycle?.deferredHeartbeatIntervalMs).toBe(45);
+    lifecycle?.onDeferredHeartbeat?.();
     lifecycle?.onDeferred();
     await settle();
 
+    expect(transport.calls.deferredHeartbeat).toHaveBeenCalledOnce();
     expect(transport.calls.deferred).toHaveBeenCalledTimes(1);
     expect(transport.calls.adopted).not.toHaveBeenCalled();
 

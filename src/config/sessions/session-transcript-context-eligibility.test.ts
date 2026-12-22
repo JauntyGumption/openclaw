@@ -210,6 +210,7 @@ it("rejects a prepared projection after a same-sequence rewrite before its claim
       ).run(sessionId);
       expect(claimPreparedSessionTranscriptProjectionInTransaction(db, plan, -1)).toBe(false);
     }, scope);
+    plan.dispose();
     expect(() => readSessionTranscriptActiveStats(scope)).toThrow(
       SessionTranscriptProjectionUnavailableError,
     );
@@ -237,6 +238,20 @@ it.each(["interrupted", "unclassified", "append", "rewrite", "delete"])(
       if (!plan) {
         throw new Error("missing prepared projection");
       }
+      const activeRows = plan.readActiveRows(0, Math.max(1, plan.activeEventCount));
+      const ftsRows: ReturnType<typeof plan.readFtsRows>["rows"] = [];
+      let ftsCursor = 0;
+      while (true) {
+        const page = plan.readFtsRows(ftsCursor, {
+          maxRows: 128,
+          maxTextBytes: 256 * 1024,
+        });
+        ftsRows.push(...page.rows);
+        ftsCursor = page.cursor;
+        if (page.done) {
+          break;
+        }
+      }
       const claimId = -1;
       runOpenClawAgentWriteTransaction(() => {
         expect(claimPreparedSessionTranscriptProjectionInTransaction(db, plan, claimId)).toBe(true);
@@ -251,7 +266,7 @@ it.each(["interrupted", "unclassified", "append", "rewrite", "delete"])(
           appendPreparedSessionTranscriptProjectionChunkInTransaction(db, {
             sessionId,
             claimId,
-            activeRows: plan.activeRows.slice(0, 1),
+            activeRows: activeRows.slice(0, 1),
           }),
         ).toBe(true);
       }, scope);
@@ -268,8 +283,8 @@ it.each(["interrupted", "unclassified", "append", "rewrite", "delete"])(
               appendPreparedSessionTranscriptProjectionChunkInTransaction(db, {
                 sessionId,
                 claimId,
-                activeRows: plan.activeRows.slice(1),
-                ftsRows: plan.ftsRows,
+                activeRows: activeRows.slice(1),
+                ftsRows,
               }),
             ).toBe(true);
             db.prepare(
@@ -309,6 +324,7 @@ it.each(["interrupted", "unclassified", "append", "rewrite", "delete"])(
         change === "delete" ? 0 : change === "append" || change === "rewrite" ? 4 : 3,
       );
       expect(projectionRows(db).every((row) => row.context_eligible !== null)).toBe(true);
+      plan.dispose();
     });
   },
 );

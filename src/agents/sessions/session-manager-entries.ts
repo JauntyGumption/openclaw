@@ -116,6 +116,97 @@ export class SessionManagerEntries extends SessionManagerPersistence {
       : undefined;
   }
 
+  /** Abandons a routine active suffix append-only without hydrating omitted history. */
+  rewindTrailingEntries(
+    predicate: (entry: SessionEntry) => boolean,
+    options?: { preserveTrailing?: (entry: SessionEntry) => boolean },
+  ): number {
+    if (!this.persistenceTarget) {
+      return this.removeTrailingEntries(predicate, options);
+    }
+
+    let preservedStart = this.fileEntries.length;
+    while (preservedStart > 1) {
+      const entry = this.fileEntries[preservedStart - 1];
+      if (!isIndexedSessionEntry(entry) || !options?.preserveTrailing?.(entry)) {
+        break;
+      }
+      preservedStart -= 1;
+    }
+
+    let removeStart = preservedStart;
+    while (removeStart > 1) {
+      const entry = this.fileEntries[removeStart - 1];
+      if (!isIndexedSessionEntry(entry) || !predicate(entry)) {
+        break;
+      }
+      removeStart -= 1;
+    }
+    if (removeStart === preservedStart) {
+      return 0;
+    }
+
+    const firstRemoved = this.fileEntries[removeStart];
+    if (!isIndexedSessionEntry(firstRemoved)) {
+      throw new Error("Routine transcript rewind has no indexed suffix entry");
+    }
+    const appendParentId = firstRemoved.parentId;
+    const targetId = this.resolveCanonicalParentId(appendParentId);
+    if (
+      (appendParentId !== null && targetId === null) ||
+      (targetId !== null && !this.byId.has(targetId)) ||
+      (appendParentId !== null &&
+        !this.byId.has(appendParentId) &&
+        !this.opaqueParentsById.has(appendParentId))
+    ) {
+      throw new Error("Routine transcript rewind exceeds the bounded resident history");
+    }
+
+    const preservedEntries = this.fileEntries
+      .slice(preservedStart)
+      .filter((entry): entry is SessionEntry => isIndexedSessionEntry(entry));
+    this.appendLeafControl({ targetId, appendParentId });
+
+    const replayedIds = new Map<string, string>();
+    for (const entry of preservedEntries) {
+      const replayedId = generateSessionEntryId();
+      const replayedBase = {
+        id: replayedId,
+        parentId: this.appendParentId,
+        timestamp: new Date().toISOString(),
+      };
+      let replayedEntry: SessionEntry;
+      if (entry.type === "label") {
+        const replayedTargetId = replayedIds.get(entry.targetId) ?? entry.targetId;
+        if (!this.byId.has(replayedTargetId)) {
+          continue;
+        }
+        replayedEntry = { ...entry, ...replayedBase, targetId: replayedTargetId };
+      } else if (entry.type === "custom") {
+        replayedEntry = { ...entry, ...replayedBase };
+      } else if (entry.type === "session_info") {
+        replayedEntry = { ...entry, ...replayedBase };
+      } else if (entry.type === "message") {
+        replayedEntry = { ...entry, ...replayedBase };
+      } else {
+        throw new Error(`Unsupported routine transcript rewind entry: ${entry.type}`);
+      }
+
+      this.appendEntry(replayedEntry, { invalidateSerializedPrefixCache: true });
+      replayedIds.set(entry.id, replayedId);
+      if (replayedEntry.type === "label") {
+        if (replayedEntry.label) {
+          this.labelsById.set(replayedEntry.targetId, replayedEntry.label);
+          this.labelTimestampsById.set(replayedEntry.targetId, replayedEntry.timestamp);
+        } else {
+          this.labelsById.delete(replayedEntry.targetId);
+          this.labelTimestampsById.delete(replayedEntry.targetId);
+        }
+      }
+    }
+    return preservedStart - removeStart;
+  }
+
   private resolveCurrentKeyedUserId(message: SessionMessageEntry["message"]): string | undefined {
     if (
       message.role !== "user" ||

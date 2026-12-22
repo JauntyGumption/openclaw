@@ -6,14 +6,11 @@ import {
   root,
 } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import {
-  buildQmdSqliteSessionParts,
   buildSessionEntry,
   isSessionArchiveArtifactName,
   listSessionTranscriptCorpusEntriesForAgent,
-  QmdSessionTranscriptGenerationChangedError,
+  statSessionEntryReadOnlySync,
   statSessionEntrySync,
-  type QmdSqliteSessionPart,
-  type SessionFileEntry,
   type SessionTranscriptCorpusEntry,
 } from "openclaw/plugin-sdk/memory-core-host-engine-qmd";
 import type { ResolvedQmdConfig } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
@@ -25,16 +22,63 @@ import {
   type QmdSessionArtifactMapping,
 } from "../qmd-session-artifacts.js";
 import { sanitizeQmdCollectionNameSegment } from "./qmd-collection-metadata.js";
+import {
+  assertQmdSessionExportReconciliationUnchanged,
+  buildQmdSessionEntryOptions,
+  buildQmdSessionExportRevision,
+  evaluateQmdSessionExportRetention,
+  isQmdMultipartSqliteSession,
+  planQmdSessionExportEntries,
+  QMD_SESSION_MULTIPART_THRESHOLD_BYTES,
+  refreshQmdSessionExportCorpusEntries,
+  type QmdSessionExportWorkloadLimits,
+} from "./qmd-session-export-policy.js";
+import {
+  buildBoundedQmdSqliteSessionEntry,
+  QmdSessionMultipartExporter,
+  pathStatRevision,
+  renderSessionMarkdown,
+  type ExportedMultipartSessionState,
+} from "./qmd-session-exporter-multipart.js";
 
 const log = createSubsystemLogger("memory");
-const QMD_SESSION_MULTIPART_THRESHOLD_BYTES = 8 * 1024 * 1024;
-const QMD_SESSION_PART_MAX_BYTES = 4 * 1024 * 1024;
-const QMD_SESSION_MULTIPART_MAX_ATTEMPTS = 3;
+export type QmdSessionExportResourceLimits = QmdSessionExportWorkloadLimits & {
+  maxAggregateLogicalBytes: number;
+  maxCompressedSourceBytes: number;
+  maxContentBytesPerEntry: number;
+  maxDecodedBytesPerArchive: number;
+  maxDecodedBytesPerRun: number;
+  maxJsonlLineBytes: number;
+  maxJsonlRecordsPerEntry: number;
+  maxMultipartManifestBytes: number;
+  maxProjectedMarkdownBytes: number;
+  maxZstdWindowLog: number;
+};
+
+// Calibrated above the measured 439,295,726-byte source corpus and its
+// 347,934,954-byte largest decoded archive. Amplification bounds stay finite.
+export const QMD_SESSION_EXPORT_DEFAULT_LIMITS = {
+  maxEligibleEntries: 500,
+  maxEligibleSourceBytes: 1024 * 1024 * 1024,
+  maxMeasuredEntries: 4_096,
+  maxSingleSourceBytes: 256 * 1024 * 1024,
+  maxAggregateLogicalBytes: 2 * 1024 * 1024 * 1024,
+  maxCompressedSourceBytes: 256 * 1024 * 1024,
+  maxContentBytesPerEntry: 512 * 1024 * 1024,
+  maxDecodedBytesPerArchive: 512 * 1024 * 1024,
+  maxDecodedBytesPerRun: 2 * 1024 * 1024 * 1024,
+  maxJsonlLineBytes: 8 * 1024 * 1024,
+  maxJsonlRecordsPerEntry: 500_000,
+  maxMultipartManifestBytes: 1024 * 1024,
+  maxProjectedMarkdownBytes: 1024 * 1024 * 1024,
+  maxZstdWindowLog: 27,
+} satisfies QmdSessionExportResourceLimits;
 
 type QmdSessionExporterConfig = {
   dir: string;
   retentionMs?: number;
   collectionName: string;
+  protectedRecallOnly?: boolean;
 };
 
 type BuildSearchPath = (
@@ -46,61 +90,57 @@ type BuildSearchPath = (
 
 type ExportedSessionState = {
   entryHash: string;
+  logicalBytes: number;
   mtimeMs: number;
+  projectedMarkdownBytes: number;
   revisionToken: string | null;
   target: string;
   targetRevision: string | null;
 };
 
-type ExportedMultipartArtifactState = {
-  artifactPath: string;
-  target: string;
-  targetRevision: string | null;
-};
-
-type ExportedMultipartSessionState = {
-  artifacts: ExportedMultipartArtifactState[];
-  mtimeMs: number;
-  revisionToken: string | null;
-};
-
-type PersistedMultipartSessionManifest = {
-  artifacts: Array<{
-    artifactPath: string;
-    targetRevision: string;
-  }>;
-  mtimeMs: number;
-  revisionToken: string;
-  version: 1;
-};
-
-type QmdExportRoot = Awaited<ReturnType<typeof root>>;
-
-function buildSessionExportRevision(corpusEntry: SessionTranscriptCorpusEntry): string | null {
-  if (!corpusEntry.contentRevision) {
-    return null;
+function resolveQmdSessionExportLimits(
+  overrides: Partial<QmdSessionExportResourceLimits> | undefined,
+): QmdSessionExportResourceLimits {
+  const limits = { ...QMD_SESSION_EXPORT_DEFAULT_LIMITS, ...overrides };
+  const integerLimits = Object.entries(limits).filter(([name]) => name !== "maxZstdWindowLog");
+  if (
+    integerLimits.some(([, value]) => !Number.isSafeInteger(value) || value < 1) ||
+    !Number.isInteger(limits.maxZstdWindowLog) ||
+    limits.maxZstdWindowLog < 10 ||
+    limits.maxZstdWindowLog > 31
+  ) {
+    throw new Error("invalid QMD session export resource limits");
   }
-  return [
-    corpusEntry.contentRevision,
-    corpusEntry.sessionKey ?? "",
-    corpusEntry.updatedAtMs ?? "",
-    corpusEntry.generatedByDreamingNarrative === true ? "dreaming" : "",
-    corpusEntry.generatedByCronRun === true ? "cron" : "",
-  ].join("\0");
+  return limits;
 }
 
-function pathStatRevision(stat: {
-  dev: number;
-  ino: number;
-  mtimeMs: number;
-  size: number;
-}): string {
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+function isMissingExportArtifactError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+async function removeExportArtifact(
+  exportRoot: Awaited<ReturnType<typeof root>>,
+  name: string,
+): Promise<void> {
+  try {
+    await exportRoot.remove(name);
+  } catch (error) {
+    if (!isMissingExportArtifactError(error)) {
+      throw error;
+    }
+  }
 }
 
 export class QmdSessionExporter {
   private readonly exportedSessionState = new Map<string, ExportedSessionState>();
   private readonly exportedMultipartSessionState = new Map<string, ExportedMultipartSessionState>();
+  private readonly limits: QmdSessionExportResourceLimits;
+  private readonly multipartExporter: QmdSessionMultipartExporter;
 
   constructor(
     readonly config: QmdSessionExporterConfig,
@@ -108,57 +148,210 @@ export class QmdSessionExporter {
     private readonly workspaceDir: string,
     private readonly indexPath: string,
     private readonly buildSearchPath: BuildSearchPath,
-  ) {}
+    options: { limits?: Partial<QmdSessionExportResourceLimits> } = {},
+  ) {
+    this.limits = resolveQmdSessionExportLimits(options.limits);
+    this.multipartExporter = new QmdSessionMultipartExporter(
+      config.dir,
+      this.limits,
+      (corpusEntry) => this.sessionExportStem(corpusEntry),
+    );
+  }
 
   async exportSessions(lease: PluginStateLeaseContext): Promise<void> {
     const { signal } = lease;
     signal.throwIfAborted();
     const exportDir = this.config.dir;
+    const operationStartedAtMs = Date.now();
+    const cutoff =
+      this.config.retentionMs === undefined ? null : operationStartedAtMs - this.config.retentionMs;
+    const protectedRecallSqliteMaxSourceBytes = this.config.protectedRecallOnly
+      ? this.limits.maxAggregateLogicalBytes
+      : undefined;
+    const admissionCorpusEntries = await listSessionTranscriptCorpusEntriesForAgent(this.agentId, {
+      includeContentRevisions: false,
+      readOnly: true,
+    });
+    signal.throwIfAborted();
+    const admission = planQmdSessionExportEntries({
+      corpusEntries: admissionCorpusEntries,
+      cutoffMs: cutoff,
+      limits: this.limits,
+      ...(protectedRecallSqliteMaxSourceBytes !== undefined
+        ? { protectedRecallSqliteMaxSourceBytes }
+        : {}),
+      statSource: (corpusEntry, buildOptions) =>
+        statSessionEntryReadOnlySync(corpusEntry.sessionFile, buildOptions),
+    });
+    if (
+      !admission.workload.complete ||
+      admission.workload.overBudget ||
+      !admission.workload.materializedArchiveBytesBounded
+    ) {
+      throw new Error(
+        `qmd session export admission refused: measured=${admission.workload.measuredCount} ` +
+          `eligible=${admission.workload.eligibleCount} unknown=${admission.workload.unknownCount} ` +
+          `sourceBytes=${admission.workload.sqliteSourceBytes + admission.workload.archiveSourceBytes} ` +
+          `largest=${admission.workload.largestEligibleSourceBytes} ` +
+          `compressedArchives=${admission.workload.compressedArchiveCount}`,
+      );
+    }
+
+    const revisionedCorpusEntries = await listSessionTranscriptCorpusEntriesForAgent(this.agentId);
+    signal.throwIfAborted();
+    const reconciliationAdmission = planQmdSessionExportEntries({
+      corpusEntries: revisionedCorpusEntries,
+      cutoffMs: cutoff,
+      limits: this.limits,
+      ...(protectedRecallSqliteMaxSourceBytes !== undefined
+        ? { protectedRecallSqliteMaxSourceBytes }
+        : {}),
+      statSource: (corpusEntry, buildOptions) =>
+        statSessionEntryReadOnlySync(corpusEntry.sessionFile, buildOptions),
+    });
+    if (!reconciliationAdmission.workload.complete || reconciliationAdmission.workload.overBudget) {
+      throw new Error("qmd session export revisioned admission snapshot is incomplete");
+    }
+    const admittedCorpusEntries = refreshQmdSessionExportCorpusEntries({
+      admissionCorpusEntries,
+      eligibleEntries: reconciliationAdmission.entries.map(({ corpusEntry }) => corpusEntry),
+      revisionedEntries: revisionedCorpusEntries,
+    });
+
     lease.assertOwned();
     await fs.mkdir(exportDir, { recursive: true });
     signal.throwIfAborted();
     const exportRoot = await root(exportDir);
     signal.throwIfAborted();
-    const corpusEntries = await listSessionTranscriptCorpusEntriesForAgent(this.agentId);
-    signal.throwIfAborted();
     const keep = new Set<string>();
     const manifestKeep = new Set<string>();
     const tracked = new Set<string>();
     const artifactMappings: QmdSessionArtifactMapping[] = [];
-    const cutoff = this.config.retentionMs ? Date.now() - this.config.retentionMs : null;
+    let decodedRunBytes = 0;
+    let executedLogicalBytes = 0;
+    let executedProtectedRecallOversizedSqliteSourceBytes = 0;
+    let executedSourceBytes = 0;
+    let projectedMarkdownBytes = 0;
+    const chargeLogicalBytes = (bytes: number, sessionId: string): void => {
+      executedLogicalBytes += bytes;
+      if (executedLogicalBytes > this.limits.maxAggregateLogicalBytes) {
+        throw new Error(`qmd session export exceeded logical byte budget for session ${sessionId}`);
+      }
+    };
+    const chargeProjectedBytes = (bytes: number, sessionId: string): void => {
+      projectedMarkdownBytes += bytes;
+      if (projectedMarkdownBytes > this.limits.maxProjectedMarkdownBytes) {
+        throw new Error(
+          `qmd session export exceeded projected Markdown budget for session ${sessionId}`,
+        );
+      }
+    };
 
-    for (const corpusEntry of corpusEntries) {
+    for (const corpusEntry of admittedCorpusEntries) {
       signal.throwIfAborted();
       const sessionFile = corpusEntry.sessionFile;
-      const revisionToken = buildSessionExportRevision(corpusEntry);
-      const buildOptions = this.buildSessionEntryOptions(corpusEntry);
-      const sqliteState =
-        corpusEntry.transcriptSource === "sqlite" && corpusEntry.storePath
-          ? statSessionEntrySync(sessionFile, buildOptions)
-          : null;
+      const revisionToken = buildQmdSessionExportRevision(corpusEntry);
+      const baseBuildOptions = buildQmdSessionEntryOptions(corpusEntry);
+      const sourceState = statSessionEntrySync(sessionFile, baseBuildOptions);
+      const retentionDecision = evaluateQmdSessionExportRetention({
+        corpusEntry,
+        cutoffMs: cutoff,
+        sourceState,
+      });
+      if (!sourceState || retentionDecision === "unknown") {
+        throw new Error(
+          `cannot establish retention eligibility for session ${corpusEntry.sessionId}`,
+        );
+      }
+      if (retentionDecision === "expired") {
+        continue;
+      }
+      const protectedRecallOversizedSqlite =
+        protectedRecallSqliteMaxSourceBytes !== undefined &&
+        sourceState.size > this.limits.maxSingleSourceBytes &&
+        isQmdMultipartSqliteSession(corpusEntry, sourceState.size);
+      const remainingSourceBytes = this.limits.maxEligibleSourceBytes - executedSourceBytes;
+      if (protectedRecallOversizedSqlite) {
+        executedProtectedRecallOversizedSqliteSourceBytes += sourceState.size;
+        if (
+          executedProtectedRecallOversizedSqliteSourceBytes > protectedRecallSqliteMaxSourceBytes
+        ) {
+          throw new Error(
+            `qmd session export execution exceeded protected-recall SQLite source budget for session ${corpusEntry.sessionId}`,
+          );
+        }
+      } else {
+        if (
+          sourceState.size > this.limits.maxSingleSourceBytes ||
+          sourceState.size > remainingSourceBytes ||
+          (sessionFile.endsWith(".zst") && sourceState.size > this.limits.maxCompressedSourceBytes)
+        ) {
+          throw new Error(
+            `qmd session export execution exceeded source budget for session ${corpusEntry.sessionId}`,
+          );
+        }
+        executedSourceBytes += sourceState.size;
+      }
+      const maxSourceBytes = protectedRecallOversizedSqlite
+        ? sourceState.size
+        : Math.min(
+            this.limits.maxSingleSourceBytes,
+            sessionFile.endsWith(".zst")
+              ? this.limits.maxCompressedSourceBytes
+              : Number.MAX_SAFE_INTEGER,
+            remainingSourceBytes,
+          );
+      const remainingProjectedBytes =
+        this.limits.maxProjectedMarkdownBytes - projectedMarkdownBytes;
+      if (remainingProjectedBytes < 1) {
+        throw new Error("qmd session export exhausted projected Markdown budget");
+      }
+      let archiveDecodedBytes = 0;
+      const buildOptions = {
+        ...baseBuildOptions,
+        failClosed: true,
+        maxContentBytes: Math.min(this.limits.maxContentBytesPerEntry, remainingProjectedBytes),
+        maxDecodedBytes: this.limits.maxDecodedBytesPerArchive,
+        maxJsonlLineBytes: this.limits.maxJsonlLineBytes,
+        maxJsonlRecords: this.limits.maxJsonlRecordsPerEntry,
+        maxSourceBytes,
+        maxZstdWindowLog: this.limits.maxZstdWindowLog,
+        signal,
+        ...(sessionFile.endsWith(".zst")
+          ? {
+              onArchiveDecodedBytes: (bytes: number) => {
+                archiveDecodedBytes += bytes;
+                decodedRunBytes += bytes;
+                if (decodedRunBytes > this.limits.maxDecodedBytesPerRun) {
+                  throw new Error("qmd session export exceeded decoded byte budget");
+                }
+                chargeLogicalBytes(bytes, corpusEntry.sessionId);
+              },
+            }
+          : {}),
+      };
 
       if (
-        sqliteState &&
-        sqliteState.size >= QMD_SESSION_MULTIPART_THRESHOLD_BYTES &&
+        sourceState &&
+        sourceState.size >= QMD_SESSION_MULTIPART_THRESHOLD_BYTES &&
         corpusEntry.storePath
       ) {
+        chargeLogicalBytes(sourceState.size, corpusEntry.sessionId);
         const previous =
           this.exportedMultipartSessionState.get(sessionFile) ??
           (revisionToken
-            ? await this.loadMultipartManifest(corpusEntry, revisionToken, exportRoot)
+            ? await this.multipartExporter.loadManifest(corpusEntry, revisionToken, exportRoot)
             : undefined);
         if (
           revisionToken &&
           previous?.revisionToken === revisionToken &&
-          (await this.multipartArtifactsIntact(exportRoot, previous))
+          (await this.multipartExporter.artifactsIntact(exportRoot, previous))
         ) {
-          if (cutoff && previous.mtimeMs < cutoff) {
-            continue;
-          }
+          chargeProjectedBytes(previous.projectedMarkdownBytes, corpusEntry.sessionId);
           tracked.add(sessionFile);
           this.exportedSessionState.delete(sessionFile);
           this.exportedMultipartSessionState.set(sessionFile, previous);
-          manifestKeep.add(path.join(exportDir, this.multipartManifestName(corpusEntry)));
+          manifestKeep.add(path.join(exportDir, this.multipartExporter.manifestName(corpusEntry)));
           for (const artifact of previous.artifacts) {
             artifactMappings.push(
               this.buildSessionArtifactMapping(
@@ -173,32 +366,34 @@ export class QmdSessionExporter {
           continue;
         }
 
-        if (cutoff && sqliteState.mtimeMs < cutoff) {
-          continue;
-        }
-        const next = await this.exportMultipartSqliteSession({
+        const next = await this.multipartExporter.exportSqliteSession({
           corpusEntry,
           exportRoot,
           lease,
+          maxContentBytes: this.limits.maxContentBytesPerEntry,
+          maxJsonlRecords: this.limits.maxJsonlRecordsPerEntry,
+          maxProjectedBytes: remainingProjectedBytes,
+          maxSourceBytes,
           previous,
           revisionToken,
         });
         if (!next) {
-          continue;
+          throw new Error(`failed to build admitted multipart session ${corpusEntry.sessionId}`);
         }
+        chargeProjectedBytes(next.projectedMarkdownBytes, corpusEntry.sessionId);
         tracked.add(sessionFile);
         this.exportedSessionState.delete(sessionFile);
         this.exportedMultipartSessionState.set(sessionFile, next);
         if (revisionToken) {
-          await this.writeMultipartManifest(corpusEntry, next, exportRoot, lease).catch(
-            (err: unknown) => {
+          await this.multipartExporter
+            .writeManifest(corpusEntry, next, exportRoot, lease)
+            .catch((err: unknown) => {
               signal.throwIfAborted();
               log.debug(
                 `failed to persist qmd multipart session manifest for ${corpusEntry.sessionId}: ${String(err)}`,
               );
-            },
-          );
-          manifestKeep.add(path.join(exportDir, this.multipartManifestName(corpusEntry)));
+            });
+          manifestKeep.add(path.join(exportDir, this.multipartExporter.manifestName(corpusEntry)));
         }
         for (const artifact of next.artifacts) {
           artifactMappings.push(
@@ -232,9 +427,8 @@ export class QmdSessionExporter {
         state.targetRevision !== null &&
         targetRevision === state.targetRevision
       ) {
-        if (cutoff && state.mtimeMs < cutoff) {
-          continue;
-        }
+        chargeLogicalBytes(state.logicalBytes, corpusEntry.sessionId);
+        chargeProjectedBytes(state.projectedMarkdownBytes, corpusEntry.sessionId);
         tracked.add(sessionFile);
         artifactMappings.push(
           this.buildSessionArtifactMapping(sessionFile, targetName, target, corpusEntry),
@@ -243,14 +437,28 @@ export class QmdSessionExporter {
         continue;
       }
 
-      const entry = await buildSessionEntry(sessionFile, buildOptions);
-      if (!entry || (cutoff && entry.mtimeMs < cutoff)) {
-        continue;
+      if (!sessionFile.endsWith(".zst")) {
+        chargeLogicalBytes(sourceState.size, corpusEntry.sessionId);
       }
-      tracked.add(sessionFile);
-      artifactMappings.push(
-        this.buildSessionArtifactMapping(sessionFile, targetName, target, corpusEntry),
+      const entry =
+        corpusEntry.transcriptSource === "sqlite"
+          ? await buildBoundedQmdSqliteSessionEntry({
+              corpusEntry,
+              maxContentBytes: buildOptions.maxContentBytes,
+              maxJsonlRecords: buildOptions.maxJsonlRecords,
+              maxSourceBytes: buildOptions.maxSourceBytes,
+              signal,
+            })
+          : await buildSessionEntry(sessionFile, buildOptions);
+      if (!entry) {
+        throw new Error(`failed to build admitted session ${corpusEntry.sessionId}`);
+      }
+      const rendered = renderSessionMarkdown(
+        entry,
+        this.limits.maxProjectedMarkdownBytes - projectedMarkdownBytes,
       );
+      const renderedBytes = Buffer.byteLength(rendered, "utf8");
+      chargeProjectedBytes(renderedBytes, corpusEntry.sessionId);
       const needsWrite =
         !state ||
         state.target !== target ||
@@ -260,7 +468,7 @@ export class QmdSessionExporter {
       let nextTargetRevision = targetRevision;
       if (needsWrite) {
         lease.assertOwned();
-        await exportRoot.write(targetName, renderSessionMarkdown(entry), { encoding: "utf-8" });
+        await exportRoot.write(targetName, rendered, { encoding: "utf-8" });
         signal.throwIfAborted();
         nextTargetRevision = await exportRoot
           .stat(targetName)
@@ -268,53 +476,57 @@ export class QmdSessionExporter {
           .catch(() => null);
         signal.throwIfAborted();
       }
+      if (nextTargetRevision === null) {
+        throw new Error(`cannot verify qmd session export artifact ${targetName}`);
+      }
       lease.assertOwned();
       this.exportedSessionState.set(sessionFile, {
         entryHash: entry.hash,
+        logicalBytes: sessionFile.endsWith(".zst") ? archiveDecodedBytes : sourceState.size,
         mtimeMs: entry.mtimeMs,
+        projectedMarkdownBytes: renderedBytes,
         revisionToken,
         target,
         targetRevision: nextTargetRevision,
       });
+      tracked.add(sessionFile);
+      artifactMappings.push(
+        this.buildSessionArtifactMapping(sessionFile, targetName, target, corpusEntry),
+      );
       keep.add(target);
     }
 
-    const exported = await exportRoot.list(".").catch((error: unknown) => {
-      signal.throwIfAborted();
-      log.debug(`failed to list qmd session exports: ${String(error)}`);
-      return [];
+    const finalCorpusEntries = await listSessionTranscriptCorpusEntriesForAgent(this.agentId, {
+      includeContentRevisions: true,
+      readOnly: true,
     });
     signal.throwIfAborted();
-    for (const name of exported) {
+    const finalSnapshot = planQmdSessionExportEntries({
+      corpusEntries: finalCorpusEntries,
+      cutoffMs: cutoff,
+      limits: this.limits,
+      ...(protectedRecallSqliteMaxSourceBytes !== undefined
+        ? { protectedRecallSqliteMaxSourceBytes }
+        : {}),
+      statSource: (corpusEntry, buildOptions) =>
+        statSessionEntryReadOnlySync(corpusEntry.sessionFile, buildOptions),
+    });
+    assertQmdSessionExportReconciliationUnchanged(reconciliationAdmission, finalSnapshot);
+
+    const exported = await exportRoot.list(".");
+    signal.throwIfAborted();
+    const staleArtifactNames = exported.filter((name) => {
       if (
         (name.startsWith(".") && name.includes(".md.stage-")) ||
         name.endsWith(".multipart.json.stage")
       ) {
-        lease.assertOwned();
-        await exportRoot.remove(name).catch(() => undefined);
-        continue;
+        return true;
       }
       if (name.endsWith(".multipart.json")) {
-        const full = path.join(exportDir, name);
-        if (!manifestKeep.has(full)) {
-          lease.assertOwned();
-          await exportRoot.remove(name).catch(() => undefined);
-        }
-        continue;
+        return !manifestKeep.has(path.join(exportDir, name));
       }
-      if (!name.endsWith(".md")) {
-        continue;
-      }
-      const full = path.join(exportDir, name);
-      if (!keep.has(full)) {
-        lease.assertOwned();
-        await exportRoot.remove(name).catch((error: unknown) => {
-          signal.throwIfAborted();
-          log.debug(`failed to remove stale qmd session export ${name}: ${String(error)}`);
-        });
-        signal.throwIfAborted();
-      }
-    }
+      return name.endsWith(".md") && !keep.has(path.join(exportDir, name));
+    });
 
     for (const [sessionFile, state] of this.exportedSessionState) {
       if (!tracked.has(sessionFile) || !isPathInside(exportDir, state.target)) {
@@ -339,6 +551,15 @@ export class QmdSessionExporter {
       indexPath: this.indexPath,
       mappings: artifactMappings,
     });
+
+    // Publish the verified replacement set before deleting stale content. If cleanup
+    // then fails, the manager skips QMD update and leaves only harmless orphan files;
+    // it never restores mappings that may reference an artifact already removed here.
+    for (const name of staleArtifactNames) {
+      signal.throwIfAborted();
+      lease.assertOwned();
+      await removeExportArtifact(exportRoot, name);
+    }
   }
 
   refreshArtifactDocIds(lease: PluginStateLeaseContext): void {
@@ -355,262 +576,6 @@ export class QmdSessionExporter {
       signal.throwIfAborted();
       log.warn(`failed to refresh qmd session artifact identity docids: ${String(err)}`);
     }
-  }
-
-  private buildSessionEntryOptions(corpusEntry: SessionTranscriptCorpusEntry) {
-    return {
-      generatedByDreamingNarrative: corpusEntry.generatedByDreamingNarrative === true,
-      generatedByCronRun: corpusEntry.generatedByCronRun === true,
-      ...(corpusEntry.transcriptSource === "sqlite" && corpusEntry.storePath
-        ? {
-            agentId: corpusEntry.agentId,
-            sessionId: corpusEntry.sessionId,
-            storePath: corpusEntry.storePath,
-          }
-        : {}),
-      ...(corpusEntry.sessionKey ? { sessionKey: corpusEntry.sessionKey } : {}),
-      ...(corpusEntry.updatedAtMs !== undefined ? { updatedAtMs: corpusEntry.updatedAtMs } : {}),
-      ...(corpusEntry.sessionKind ? { sessionKind: corpusEntry.sessionKind } : {}),
-    };
-  }
-
-  private async multipartArtifactsIntact(
-    exportRoot: QmdExportRoot,
-    state: ExportedMultipartSessionState,
-  ): Promise<boolean> {
-    for (const artifact of state.artifacts) {
-      if (artifact.targetRevision === null) {
-        return false;
-      }
-      const revision = await exportRoot
-        .stat(artifact.artifactPath)
-        .then(pathStatRevision)
-        .catch(() => null);
-      if (revision !== artifact.targetRevision) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  private async exportMultipartSqliteSession(params: {
-    corpusEntry: SessionTranscriptCorpusEntry;
-    exportRoot: QmdExportRoot;
-    lease: PluginStateLeaseContext;
-    previous: ExportedMultipartSessionState | undefined;
-    revisionToken: string | null;
-  }): Promise<ExportedMultipartSessionState | null> {
-    const { corpusEntry, exportRoot, lease, previous, revisionToken } = params;
-    if (corpusEntry.transcriptSource !== "sqlite" || !corpusEntry.storePath) {
-      return null;
-    }
-    const sessionFile = corpusEntry.sessionFile;
-    const exportDir = this.config.dir;
-    const previousByPath = new Map(
-      previous?.artifacts.map((artifact) => [artifact.artifactPath, artifact]) ?? [],
-    );
-
-    for (let attempt = 0; attempt < QMD_SESSION_MULTIPART_MAX_ATTEMPTS; attempt += 1) {
-      const staged: Array<{
-        artifactPath: string;
-        stageName: string;
-        target: string;
-      }> = [];
-      const installedArtifactPaths: string[] = [];
-      const artifacts: ExportedMultipartArtifactState[] = [];
-      let mtimeMs = corpusEntry.updatedAtMs ?? 0;
-      try {
-        for await (const part of buildQmdSqliteSessionParts(sessionFile, {
-          agentId: corpusEntry.agentId,
-          sessionId: corpusEntry.sessionId,
-          storePath: corpusEntry.storePath,
-          ...(corpusEntry.sessionKey ? { sessionKey: corpusEntry.sessionKey } : {}),
-          ...(corpusEntry.updatedAtMs !== undefined
-            ? { updatedAtMs: corpusEntry.updatedAtMs }
-            : {}),
-          generatedByDreamingNarrative: corpusEntry.generatedByDreamingNarrative === true,
-          generatedByCronRun: corpusEntry.generatedByCronRun === true,
-          ...(corpusEntry.sessionKind ? { sessionKind: corpusEntry.sessionKind } : {}),
-          maxPartBytes: QMD_SESSION_PART_MAX_BYTES,
-        })) {
-          lease.signal.throwIfAborted();
-          mtimeMs = part.mtimeMs;
-          const artifactPath = this.multipartArtifactName(corpusEntry, part);
-          const target = path.join(exportDir, artifactPath);
-          const prior = previousByPath.get(artifactPath);
-          const currentRevision = await exportRoot
-            .stat(artifactPath)
-            .then(pathStatRevision)
-            .catch(() => null);
-          if (prior && prior.targetRevision !== null && currentRevision === prior.targetRevision) {
-            artifacts.push({
-              artifactPath,
-              target,
-              targetRevision: prior.targetRevision,
-            });
-            continue;
-          }
-
-          const rendered = renderSessionMarkdown(part);
-          if (!prior && currentRevision !== null) {
-            const unchanged = await fs
-              .readFile(target, "utf8")
-              .then((existing) => existing === rendered)
-              .catch(() => false);
-            if (unchanged) {
-              artifacts.push({
-                artifactPath,
-                target,
-                targetRevision: currentRevision,
-              });
-              continue;
-            }
-          }
-
-          const stageName = `.${artifactPath}.stage-${attempt + 1}`;
-          lease.assertOwned();
-          await exportRoot.write(stageName, rendered, { encoding: "utf-8" });
-          staged.push({ artifactPath, stageName, target });
-          artifacts.push({ artifactPath, target, targetRevision: null });
-        }
-
-        for (const stagedArtifact of staged) {
-          lease.signal.throwIfAborted();
-          lease.assertOwned();
-          await exportRoot.remove(stagedArtifact.artifactPath).catch(() => undefined);
-          await fs.rename(path.join(exportDir, stagedArtifact.stageName), stagedArtifact.target);
-          installedArtifactPaths.push(stagedArtifact.artifactPath);
-        }
-
-        const finalized: ExportedMultipartArtifactState[] = [];
-        for (const artifact of artifacts) {
-          lease.signal.throwIfAborted();
-          const targetRevision = await exportRoot
-            .stat(artifact.artifactPath)
-            .then(pathStatRevision)
-            .catch(() => null);
-          finalized.push({ ...artifact, targetRevision });
-        }
-        return {
-          artifacts: finalized,
-          mtimeMs,
-          revisionToken,
-        };
-      } catch (err) {
-        for (const stagedArtifact of staged) {
-          await exportRoot.remove(stagedArtifact.stageName).catch(() => undefined);
-        }
-        for (const artifactPath of installedArtifactPaths) {
-          await exportRoot.remove(artifactPath).catch(() => undefined);
-        }
-        if (
-          err instanceof QmdSessionTranscriptGenerationChangedError &&
-          attempt + 1 < QMD_SESSION_MULTIPART_MAX_ATTEMPTS
-        ) {
-          log.debug(
-            `qmd session export generation changed for ${corpusEntry.sessionId}; retrying multipart export`,
-          );
-          continue;
-        }
-        throw err;
-      }
-    }
-    return null;
-  }
-
-  private multipartArtifactName(
-    corpusEntry: SessionTranscriptCorpusEntry,
-    part: QmdSqliteSessionPart,
-  ): string {
-    const partNumber = String(part.partIndex).padStart(6, "0");
-    const contentKey = part.hash.slice(0, 16);
-    return `${this.sessionExportStem(corpusEntry)}.part-${partNumber}.${contentKey}.md`;
-  }
-
-  private multipartManifestName(corpusEntry: SessionTranscriptCorpusEntry): string {
-    return `.${this.sessionExportStem(corpusEntry)}.multipart.json`;
-  }
-
-  private async loadMultipartManifest(
-    corpusEntry: SessionTranscriptCorpusEntry,
-    revisionToken: string,
-    exportRoot: QmdExportRoot,
-  ): Promise<ExportedMultipartSessionState | undefined> {
-    const manifestName = this.multipartManifestName(corpusEntry);
-    const manifestPath = path.join(this.config.dir, manifestName);
-    try {
-      const parsed = JSON.parse(
-        await fs.readFile(manifestPath, "utf8"),
-      ) as Partial<PersistedMultipartSessionManifest>;
-      if (
-        parsed.version !== 1 ||
-        parsed.revisionToken !== revisionToken ||
-        typeof parsed.mtimeMs !== "number" ||
-        !Array.isArray(parsed.artifacts)
-      ) {
-        return undefined;
-      }
-      const artifacts: ExportedMultipartArtifactState[] = [];
-      const stem = `${this.sessionExportStem(corpusEntry)}.part-`;
-      for (const artifact of parsed.artifacts) {
-        if (
-          !artifact ||
-          typeof artifact.artifactPath !== "string" ||
-          typeof artifact.targetRevision !== "string" ||
-          path.basename(artifact.artifactPath) !== artifact.artifactPath ||
-          !artifact.artifactPath.startsWith(stem) ||
-          !artifact.artifactPath.endsWith(".md")
-        ) {
-          return undefined;
-        }
-        artifacts.push({
-          artifactPath: artifact.artifactPath,
-          target: path.join(this.config.dir, artifact.artifactPath),
-          targetRevision: artifact.targetRevision,
-        });
-      }
-      if (artifacts.length === 0) {
-        return undefined;
-      }
-      const state: ExportedMultipartSessionState = {
-        artifacts,
-        mtimeMs: parsed.mtimeMs,
-        revisionToken,
-      };
-      return (await this.multipartArtifactsIntact(exportRoot, state)) ? state : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private async writeMultipartManifest(
-    corpusEntry: SessionTranscriptCorpusEntry,
-    state: ExportedMultipartSessionState,
-    exportRoot: QmdExportRoot,
-    lease: PluginStateLeaseContext,
-  ): Promise<void> {
-    if (!state.revisionToken || state.artifacts.some((artifact) => !artifact.targetRevision)) {
-      return;
-    }
-    const manifestName = this.multipartManifestName(corpusEntry);
-    const stageName = `${manifestName}.stage`;
-    const manifest: PersistedMultipartSessionManifest = {
-      artifacts: state.artifacts.map((artifact) => ({
-        artifactPath: artifact.artifactPath,
-        targetRevision: artifact.targetRevision as string,
-      })),
-      mtimeMs: state.mtimeMs,
-      revisionToken: state.revisionToken,
-      version: 1,
-    };
-    lease.assertOwned();
-    await exportRoot.write(stageName, `${JSON.stringify(manifest)}\n`, { encoding: "utf-8" });
-    lease.signal.throwIfAborted();
-    lease.assertOwned();
-    await fs.rename(
-      path.join(this.config.dir, stageName),
-      path.join(this.config.dir, manifestName),
-    );
   }
 
   private buildSessionArtifactMapping(
@@ -659,6 +624,7 @@ export function resolveQmdSessionExporterConfig(params: {
       ? { retentionMs: params.qmd.sessions.retentionDays * 24 * 60 * 60 * 1000 }
       : {}),
     collectionName: pickSessionCollectionName(params.qmd, params.agentId),
+    protectedRecallOnly: !params.qmd.sessions.readable,
   };
 }
 
@@ -675,10 +641,4 @@ function pickSessionCollectionName(qmd: ResolvedQmdConfig, agentId: string): str
     candidate = `${base}-${counter}`;
   }
   return candidate;
-}
-
-function renderSessionMarkdown(entry: SessionFileEntry): string {
-  const header = `# Session ${path.basename(entry.path, path.extname(entry.path))}`;
-  const body = entry.content?.trim().length ? entry.content.trim() : "(empty)";
-  return `${header}\n\n${body}\n`;
 }

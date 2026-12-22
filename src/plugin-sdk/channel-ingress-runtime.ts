@@ -64,6 +64,8 @@ export type {
 export type { ResolvedChannelImplicitMentions } from "../config/implicit-mentions.js";
 
 type ChannelIngressLifecycle = Omit<ChannelIngressMonitorLifecycle, "admission">;
+type ChannelIngressLifecycleSource = Omit<ChannelIngressLifecycle, "onAdoptionFinalizing"> &
+  Partial<Pick<ChannelIngressLifecycle, "onAdoptionFinalizing">>;
 
 type StandardRawEventPayload = { version: 1; rawEvent: string };
 type StandardRawEventAdmission<TInspection> =
@@ -132,7 +134,7 @@ export function createStandardRawEventIngressMonitor<
 
 /** Fan one logical inbound turn's ownership lifecycle across its durable claims. */
 export function fanInChannelIngressLifecycles(
-  inputs: readonly (ChannelIngressLifecycle | undefined)[],
+  inputs: readonly (ChannelIngressLifecycleSource | undefined)[],
 ): {
   lifecycle: ChannelIngressLifecycle | undefined;
   settle: () => Promise<void>;
@@ -156,7 +158,9 @@ export function fanInChannelIngressLifecycles(
       await lifecycle.onAdopted();
     }
   };
-  const fanOut = async (invoke: (lifecycle: ChannelIngressLifecycle) => void | Promise<void>) => {
+  const fanOut = async (
+    invoke: (lifecycle: ChannelIngressLifecycleSource) => void | Promise<void>,
+  ) => {
     await Promise.all(lifecycles.map(async (lifecycle) => await invoke(lifecycle)));
   };
   const abandonAll = () => fanOut((lifecycle) => lifecycle.onAbandoned());
@@ -164,6 +168,16 @@ export function fanInChannelIngressLifecycles(
     fanOut((lifecycle) =>
       lifecycle.onFailed ? lifecycle.onFailed(error) : lifecycle.onAbandoned(),
     );
+  const deferredHeartbeatIntervalMs = lifecycles.reduce<number | undefined>(
+    (minimum, lifecycle) => {
+      const intervalMs = lifecycle.deferredHeartbeatIntervalMs;
+      if (intervalMs === undefined || !Number.isFinite(intervalMs) || intervalMs <= 0) {
+        return minimum;
+      }
+      return minimum === undefined ? intervalMs : Math.min(minimum, intervalMs);
+    },
+    undefined,
+  );
   const supportsCancellation = lifecycles.every((lifecycle) => lifecycle.onCancelled !== undefined);
   // Omit aggregate cancellation unless every durable source supports it. Callers
   // can then use settle/abandon without an acknowledged-but-unsettled claim.
@@ -192,9 +206,10 @@ export function fanInChannelIngressLifecycles(
           lifecycle.onDeferredHeartbeat?.();
         }
       },
+      deferredHeartbeatIntervalMs,
       onAdoptionFinalizing: () => {
         for (const lifecycle of lifecycles) {
-          lifecycle.onAdoptionFinalizing();
+          lifecycle.onAdoptionFinalizing?.();
         }
       },
       onFailed: async (error) => {

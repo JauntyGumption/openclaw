@@ -19,8 +19,8 @@ import { readFileRangeAsync } from "../config/sessions/file-range.js";
 import { parseSqliteSessionFileMarker } from "../config/sessions/legacy-sqlite-marker.js";
 import {
   loadSessionEntry,
-  loadTranscriptEventsSync,
   patchSessionEntryCore,
+  readRecentSessionTranscriptMessageEvents,
   type SessionCompactionCheckpointMutationResult,
   type SessionTranscriptRuntimeTarget,
 } from "../config/sessions/session-accessor.js";
@@ -352,20 +352,21 @@ export async function readSessionLeafStateFromTranscriptAsync(
   sessionFile: string | SessionTranscriptRuntimeTarget,
   maxBytes = MAX_COMPACTION_CHECKPOINT_LEAF_SCAN_BYTES,
 ): Promise<{ entryId: string; leafId: string | null } | null> {
-  if (typeof sessionFile !== "string") {
-    const records = loadTranscriptEventsSync(sessionFile).filter(
-      (event): event is Record<string, unknown> =>
-        Boolean(event) && typeof event === "object" && !Array.isArray(event),
-    );
-    return readSessionLeafStateFromRecords(records);
+  const sqliteTarget =
+    typeof sessionFile === "string" ? parseSqliteSessionFileMarker(sessionFile) : sessionFile;
+  if (sqliteTarget) {
+    // Checkpoint persistence only needs the authoritative active SQLite leaf.
+    // Ask the indexed projection for identity without materializing transcript payloads.
+    const activeLeafEntryId =
+      readRecentSessionTranscriptMessageEvents(sqliteTarget, {
+        maxBytes: 1024,
+        maxLines: 0,
+        maxMessages: 0,
+      }).activeLeafEntryId ?? null;
+    return activeLeafEntryId ? { entryId: activeLeafEntryId, leafId: activeLeafEntryId } : null;
   }
-  const sqliteMarker = parseSqliteSessionFileMarker(sessionFile);
-  if (sqliteMarker) {
-    const records = loadTranscriptEventsSync(sqliteMarker).filter(
-      (event): event is Record<string, unknown> =>
-        Boolean(event) && typeof event === "object" && !Array.isArray(event),
-    );
-    return readSessionLeafStateFromRecords(records);
+  if (typeof sessionFile !== "string") {
+    return null;
   }
 
   let fileHandle: Awaited<ReturnType<typeof fs.open>> | undefined;
@@ -620,11 +621,14 @@ async function captureCompactionCheckpointSnapshotAsync(params: {
   const maxBytes = params.maxBytes ?? MAX_COMPACTION_CHECKPOINT_LEAF_SCAN_BYTES;
   const sqliteTarget = params.sessionTarget ?? parseSqliteSessionFileMarker(sessionFile);
   if (sqliteTarget) {
-    if (typeof params.sessionManager?.getEntries !== "function") {
-      return null;
-    }
-    const entryRecords = params.sessionManager.getEntries();
-    const transcriptState = readSessionLeafStateFromRecords(entryRecords);
+    const sessionManager = params.sessionManager;
+    const transcriptState =
+      typeof sessionManager?.getEntries === "function"
+        ? readSessionLeafStateFromRecords(sessionManager.getEntries())
+        : await readSessionLeafStateFromTranscriptAsync(
+            params.sessionTarget ?? sessionFile,
+            maxBytes,
+          );
     const position = resolveCompactionCheckpointTranscriptPosition({
       preferredLeafId: liveLeafId,
       transcriptState,
@@ -635,8 +639,8 @@ async function captureCompactionCheckpointSnapshotAsync(params: {
     }
     return {
       sessionId:
-        typeof params.sessionManager.getSessionId === "function"
-          ? params.sessionManager.getSessionId()
+        typeof sessionManager?.getSessionId === "function"
+          ? sessionManager.getSessionId()
           : sqliteTarget.sessionId,
       leafId,
       ...(position.entryId ? { entryId: position.entryId } : {}),

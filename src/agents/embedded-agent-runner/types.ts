@@ -7,7 +7,10 @@ import type {
   SessionContextBudgetStatus,
   SessionSystemPromptReport,
 } from "../../config/sessions/types.js";
-import type { ContextEngineSessionTarget } from "../../context-engine/types.js";
+import type {
+  CompactionDeferredMaintenance,
+  ContextEngineSessionTarget,
+} from "../../context-engine/types.js";
 import type { DiagnosticTraceContext } from "../../infra/diagnostic-trace-context.js";
 import type { AcceptedSessionSpawn } from "../accepted-session-spawn.js";
 import type { AgentRunTerminalReceipt } from "../agent-run-terminal-receipt.js";
@@ -283,6 +286,7 @@ export type EmbeddedAgentCompactResult = {
   compacted: boolean;
   compactionKind?: "context-engine" | "native-harness" | "server-endpoint";
   reason?: string;
+  deferredMaintenance?: CompactionDeferredMaintenance;
   /** Structured failure metadata used by model fallback classification. */
   failure?: {
     reason?: string;

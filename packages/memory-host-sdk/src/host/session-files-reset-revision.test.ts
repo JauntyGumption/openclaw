@@ -73,7 +73,7 @@ describe("SQLite session snapshots and reset content revision", () => {
           content: "Internal poll.",
           provenance: { kind: "internal_system", sourceTool: "heartbeat" },
         },
-        { role: "toolResult", content: "Background result." },
+        { role: "toolResult", content: "Background result.", details: "x".repeat(64_000) },
         {
           role: "assistant",
           content: [
@@ -97,6 +97,15 @@ describe("SQLite session snapshots and reset content revision", () => {
           __openclaw: { senderIsOwner: true },
         },
         { role: "assistant", content: [{ type: "text", text: "Photo answer." }] },
+        {
+          role: "assistant",
+          timestamp: 1000,
+          content: [
+            { type: "thinking", thinking: "x".repeat(64_000) },
+            { type: "text", text: "" },
+          ],
+          providerReplay: { payload: "x".repeat(64_000) },
+        },
       ];
       const records = [
         { type: "custom", customType: "metadata", data: {} },
@@ -153,7 +162,7 @@ describe("SQLite session snapshots and reset content revision", () => {
       );
       const observations = messages
         .filter((message) => message.role !== "toolResult")
-        .map((message) => [message, observedAt]);
+        .map((message) => [message, "timestamp" in message ? 1_000_000 : observedAt]);
       expect(sqliteObserver.mock.calls).toEqual(observations);
       expect(archiveObserver.mock.calls).toEqual(observations);
       const cutoff = Symbol.for("openclaw.memory.sessionResetRecallCutoff");

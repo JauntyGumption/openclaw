@@ -21,6 +21,7 @@ import {
   withOwnedSessionTranscriptWrites,
 } from "../../../config/sessions/transcript-write-context.js";
 import { buildTimestampPrefix } from "../../../gateway/server-methods/agent-timestamp.js";
+import { MAIN_SESSION_RESTART_RECOVERY_SOURCE_TOOL } from "../../../sessions/input-provenance.js";
 import { withOpenClawTestState } from "../../../test-utils/openclaw-test-state.js";
 import type { AgentMessage } from "../../runtime/index.js";
 import type { guardSessionManager } from "../../session-tool-result-guard-wrapper.js";
@@ -101,6 +102,41 @@ async function withPersistedOrphanBoundary(
 }
 
 describe("prepareEmbeddedAttemptSessionBoundary", () => {
+  it.each([
+    { parent: true, metadata: true },
+    { parent: true, metadata: false },
+    { parent: false, metadata: true },
+    { parent: false, metadata: false },
+  ])("preserves the unanswered external user leaf during restart recovery: %j", async (options) => {
+    await withPersistedOrphanBoundary(options, async ({ input, manager, orphanId, target }) => {
+      const before = loadTranscriptEventsSync(target);
+      const invalidated = vi.fn();
+      input.attempt.onUserMessagePersistenceInvalidated = invalidated;
+      (
+        input.attempt as typeof input.attempt & {
+          inputProvenance: {
+            kind: "internal_system";
+            sourceSessionKey: string;
+            sourceTool: string;
+          };
+        }
+      ).inputProvenance = {
+        kind: "internal_system",
+        sourceSessionKey: target.sessionKey,
+        sourceTool: MAIN_SESSION_RESTART_RECOVERY_SOURCE_TOOL,
+      };
+      const leafBefore = manager.getLeafId();
+
+      const boundary = await prepareEmbeddedAttemptSessionBoundary(input);
+
+      expect(boundary.orphanRepair).toBeUndefined();
+      expect(manager.getLeafId()).toBe(leafBefore);
+      expect(manager.getBranch().findLast((entry) => entry.type === "message")?.id).toBe(orphanId);
+      expect(loadTranscriptEventsSync(target)).toEqual(before);
+      expect(invalidated).not.toHaveBeenCalled();
+    });
+  });
+
   it.each(["aborted", "rebound-writer"] as const)(
     "does not persist orphan repair for an unavailable owner: %s",
     async (reason) => {

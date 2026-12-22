@@ -7,6 +7,7 @@ import {
 import { listSessionsNeedingTranscriptIndexReconcile } from "./session-transcript-index.js";
 import {
   prepareSessionTranscriptProjection,
+  type PreparedSessionTranscriptActiveRow,
   type PreparedSessionTranscriptProjection,
   type PreparedSessionTranscriptProjectionMetadata,
   type TranscriptIndexEntry,
@@ -36,7 +37,7 @@ export type EncodedTranscriptFtsChunk = {
 export type SessionTranscriptReconcileWorkerMessage =
   | {
       type: "active-chunk";
-      rows: PreparedSessionTranscriptProjection["activeRows"];
+      rows: PreparedSessionTranscriptActiveRow[];
       sessionId: string;
     }
   | { type: "done" }
@@ -124,48 +125,53 @@ function encodeFtsChunk(rows: readonly TranscriptIndexEntry[]): EncodedTranscrip
   return { rows: metadata, textBytes };
 }
 
-function takeFtsChunkEnd(rows: readonly TranscriptIndexEntry[], start: number): number {
-  let bytes = 0;
-  let end = start;
-  while (end < rows.length && end - start < FTS_ROWS_PER_CHUNK) {
-    const rowBytes = Buffer.byteLength(rows[end]?.text ?? "", "utf8");
-    if (end > start && bytes + rowBytes > FTS_TEXT_BYTES_PER_CHUNK) {
-      break;
-    }
-    bytes += rowBytes;
-    end += 1;
-  }
-  return end;
-}
-
 async function streamPreparedProjection(plan: PreparedSessionTranscriptProjection): Promise<void> {
-  const { activeRows, ftsRows, ...metadata } = plan;
-  if (!(await postAndWait({ type: "plan-start", plan: metadata }))) {
-    return;
-  }
-  for (let offset = 0; offset < activeRows.length; offset += ACTIVE_ROWS_PER_CHUNK) {
-    if (
-      !(await postAndWait({
-        type: "active-chunk",
-        rows: activeRows.slice(offset, offset + ACTIVE_ROWS_PER_CHUNK),
-        sessionId: plan.sessionId,
-      }))
-    ) {
+  try {
+    const metadata: PreparedSessionTranscriptProjectionMetadata = {
+      activeEventCount: plan.activeEventCount,
+      activeMessageCount: plan.activeMessageCount,
+      leafEventId: plan.leafEventId,
+      sessionId: plan.sessionId,
+      sourceIndexedSeq: plan.sourceIndexedSeq,
+      sourceTranscriptUpdatedAt: plan.sourceTranscriptUpdatedAt,
+    };
+    if (!(await postAndWait({ type: "plan-start", plan: metadata }))) {
       return;
     }
-  }
-  for (let offset = 0; offset < ftsRows.length;) {
-    const end = takeFtsChunkEnd(ftsRows, offset);
-    const chunk = encodeFtsChunk(ftsRows.slice(offset, end));
-    const accepted = await postAndWait({ type: "fts-chunk", chunk, sessionId: plan.sessionId }, [
-      chunk.textBytes.buffer,
-    ]);
-    if (!accepted) {
-      return;
+    for (let offset = 0; offset < plan.activeEventCount; offset += ACTIVE_ROWS_PER_CHUNK) {
+      const rows = plan.readActiveRows(offset, ACTIVE_ROWS_PER_CHUNK);
+      if (rows.length === 0) {
+        throw new Error("prepared transcript projection ended before its active row count");
+      }
+      if (!(await postAndWait({ type: "active-chunk", rows, sessionId: plan.sessionId }))) {
+        return;
+      }
     }
-    offset = end;
+    let cursor = 0;
+    while (true) {
+      const page = plan.readFtsRows(cursor, {
+        maxRows: FTS_ROWS_PER_CHUNK,
+        maxTextBytes: FTS_TEXT_BYTES_PER_CHUNK,
+      });
+      cursor = page.cursor;
+      if (page.rows.length > 0) {
+        const chunk = encodeFtsChunk(page.rows);
+        if (
+          !(await postAndWait({ type: "fts-chunk", chunk, sessionId: plan.sessionId }, [
+            chunk.textBytes.buffer,
+          ]))
+        ) {
+          return;
+        }
+      }
+      if (page.done) {
+        break;
+      }
+    }
+    await postAndWait({ type: "plan-finish", sessionId: plan.sessionId });
+  } finally {
+    plan.dispose();
   }
-  await postAndWait({ type: "plan-finish", sessionId: plan.sessionId });
 }
 
 async function run(): Promise<void> {

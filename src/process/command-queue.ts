@@ -7,6 +7,7 @@ import {
   logLaneDequeue,
   logLaneEnqueue,
 } from "../logging/diagnostic-runtime.js";
+import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import {
   applyCommandLaneCapacity,
   canAdmitInGroup,
@@ -52,6 +53,38 @@ export class CommandLaneClearedError extends Error {
     super(lane ? `Command lane "${lane}" cleared` : "Command lane cleared");
     this.name = "CommandLaneClearedError";
   }
+}
+
+type CommandLaneCapacityHolder = {
+  release: () => void;
+  settled: Promise<void>;
+};
+
+type ActiveCommandLaneTaskContext = {
+  currentGeneration: number;
+  currentTaskId: number | undefined;
+  holder: CommandLaneCapacityHolder | undefined;
+  lane: string;
+  state: LaneState;
+};
+
+const activeCommandLaneTaskContext = resolveGlobalSingleton(
+  Symbol.for("openclaw.activeCommandLaneTaskContext"),
+  () => new AsyncLocalStorage<ActiveCommandLaneTaskContext>(),
+);
+
+function createDeferredSignal(): {
+  promise: Promise<void>;
+  reject: (error: unknown) => void;
+  resolve: () => void;
+} {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, reject, resolve };
 }
 
 /**
@@ -141,6 +174,82 @@ function completeTask(state: LaneState, taskId: number, taskGeneration: number):
   return true;
 }
 
+async function releaseCommandLaneTaskCapacity(
+  context: ActiveCommandLaneTaskContext,
+): Promise<void> {
+  const holder = context.holder;
+  context.holder = undefined;
+  const taskId = context.currentTaskId;
+  context.currentTaskId = undefined;
+  if (holder) {
+    holder.release();
+    await holder.settled.catch(() => undefined);
+    return;
+  }
+  if (taskId === undefined) {
+    return;
+  }
+  if (completeTask(context.state, taskId, context.currentGeneration)) {
+    drainReadyCommandLane(context.lane, context.state);
+  }
+}
+
+/**
+ * Runs one wait without retaining the current lane's active capacity, then
+ * reacquires that same lane before the caller continues its admitted task.
+ */
+export async function withCurrentCommandLaneCapacityYielded<T>(
+  wait: () => Promise<T>,
+  options?: CommandQueueEnqueueOptions & { assertResume?: () => void },
+): Promise<T> {
+  const context = activeCommandLaneTaskContext.getStore();
+  if (!context || context.currentTaskId === undefined) {
+    throw new Error("Command lane capacity yield requires an active queue task");
+  }
+
+  const expectedGeneration = context.currentGeneration;
+  await releaseCommandLaneTaskCapacity(context);
+  const outcome = await wait().then(
+    (value) => ({ status: "fulfilled" as const, value }),
+    (error: unknown) => ({ status: "rejected" as const, error }),
+  );
+
+  const acquired = createDeferredSignal();
+  const release = createDeferredSignal();
+  const { assertResume, ...enqueueOptions } = options ?? {};
+  const holderPromise = activeCommandLaneTaskContext.exit(() =>
+    enqueueCommandInLane(
+      context.lane,
+      async (marker) => {
+        if (
+          marker.generation !== expectedGeneration ||
+          context.state.generation !== expectedGeneration ||
+          getQueueState().lanes.get(context.lane) !== context.state
+        ) {
+          throw new CommandLaneClearedError(context.lane);
+        }
+        assertResume?.();
+        context.currentGeneration = marker.generation;
+        context.currentTaskId = marker.taskId;
+        acquired.resolve();
+        await release.promise;
+      },
+      enqueueOptions,
+    ),
+  );
+  context.holder = {
+    release: release.resolve,
+    settled: holderPromise,
+  };
+  void holderPromise.catch(acquired.reject);
+  await acquired.promise;
+
+  if (outcome.status === "rejected") {
+    throw outcome.error;
+  }
+  return outcome.value;
+}
+
 function retireIdleScopedCommandLane(state: LaneState): void {
   if (
     state.draining ||
@@ -189,8 +298,14 @@ async function runQueueEntryTask(
   lane: string,
   entry: QueueEntry,
   marker: CommandLaneTaskMarker,
+  taskContext: ActiveCommandLaneTaskContext,
 ): Promise<unknown> {
-  const taskPromise = Promise.resolve().then(() => entry.task(marker));
+  const runInAsyncContext = entry.runInAsyncContext ?? ((run) => run());
+  const taskPromise = Promise.resolve().then(() =>
+    runInAsyncContext(() =>
+      activeCommandLaneTaskContext.run(taskContext, () => entry.task(marker)),
+    ),
+  );
   const taskTimeoutMs = normalizeTaskTimeoutMs(entry.taskTimeoutMs);
   if (taskTimeoutMs === undefined) {
     return await taskPromise;
@@ -360,22 +475,35 @@ function drainLane(
       logLaneDequeue(lane, waitedMs, state.queue.length);
       void (async () => {
         const startTime = Date.now();
+        const taskContext: ActiveCommandLaneTaskContext = {
+          currentGeneration: taskGeneration,
+          currentTaskId: taskId,
+          holder: undefined,
+          lane,
+          state,
+        };
         try {
-          const result = await runQueueEntryTask(lane, entry, {
+          const result = await runQueueEntryTask(
             lane,
-            taskId,
-            generation: taskGeneration,
-          });
-          const completedCurrentGeneration = completeTask(state, taskId, taskGeneration);
-          if (completedCurrentGeneration) {
+            entry,
+            {
+              lane,
+              taskId,
+              generation: taskGeneration,
+            },
+            taskContext,
+          );
+          const ownedCapacity = taskContext.currentTaskId !== undefined || taskContext.holder;
+          await releaseCommandLaneTaskCapacity(taskContext);
+          if (ownedCapacity) {
             diag.debug(
               `lane task done: lane=${lane} durationMs=${Date.now() - startTime} active=${state.activeTaskIds.size} queued=${state.queue.length}`,
             );
-            drainReadyCommandLane(lane, state);
           }
           entry.resolve(result);
         } catch (err) {
-          const completedCurrentGeneration = completeTask(state, taskId, taskGeneration);
+          const ownedCapacity = taskContext.currentTaskId !== undefined || taskContext.holder;
+          await releaseCommandLaneTaskCapacity(taskContext);
           const isProbeLane = isQuietProbeLane(lane);
           if (!isProbeLane && !isExpectedNonErrorLaneFailure(err)) {
             diag.error(
@@ -387,7 +515,7 @@ function drainLane(
               `lane task interrupted: lane=${lane} durationMs=${Date.now() - startTime} reason="${String(err)}"`,
             );
           }
-          if (completedCurrentGeneration) {
+          if (!ownedCapacity) {
             drainReadyCommandLane(lane, state);
           }
           entry.reject(err);
@@ -525,7 +653,8 @@ export function enqueueCommandInLane<T>(
   const state = getLaneState(cleaned);
   return new Promise<T>((resolve, reject) => {
     const entry: QueueEntry = {
-      task: (marker) => runInAsyncContext(runWithGatewayRootWorkReadmission, () => task(marker)),
+      runInAsyncContext,
+      task: (marker) => runWithGatewayRootWorkReadmission(() => task(marker)),
       resolve: (value) => resolve(value as T),
       reject,
       enqueuedAt: Date.now(),

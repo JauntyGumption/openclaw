@@ -644,6 +644,8 @@ describe("createSlackMessageHandler", () => {
       abortSignal: new AbortController().signal,
       onAdopted: vi.fn(),
       onDeferred: vi.fn(),
+      onDeferredHeartbeat: vi.fn(),
+      deferredHeartbeatIntervalMs: 90,
       onAbandoned: vi.fn(),
       onSessionRouted: vi.fn(async () => {}),
     };
@@ -683,6 +685,9 @@ describe("createSlackMessageHandler", () => {
     };
     expect(prepared.turnAdoptionLifecycle?.admission).toBe("exclusive");
     expect(prepared.turnAdoptionLifecycle?.abortSignal).toBe(turnAdoptionLifecycle.abortSignal);
+    expect(prepared.turnAdoptionLifecycle?.deferredHeartbeatIntervalMs).toBe(90);
+    prepared.turnAdoptionLifecycle?.onDeferredHeartbeat?.();
+    expect(turnAdoptionLifecycle.onDeferredHeartbeat).toHaveBeenCalledOnce();
     await prepared.turnAdoptionLifecycle?.onAdopted();
     expect(turnAdoptionLifecycle.onAdopted).toHaveBeenCalledTimes(1);
     prepared.turnAdoptionLifecycle?.onDeferred();

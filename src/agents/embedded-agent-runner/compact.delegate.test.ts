@@ -173,6 +173,43 @@ async function createFixture(operation: "summary" | "endpoint", globalAlias = fa
 }
 
 describe("direct compactor through the context-engine delegate", () => {
+  it("preserves projection-rebuild maintenance as typed delegate state", async () => {
+    const fixture = await createFixture("summary");
+    const database = databases.openOpenClawAgentDatabase({
+      agentId: fixture.target.agentId,
+      path: fixture.target.storePath,
+    });
+    database.db
+      .prepare("UPDATE session_transcript_index_state SET needs_rebuild = 1 WHERE session_id = ?")
+      .run(fixture.target.sessionId);
+
+    const result = await delegate({
+      sessionId: fixture.target.sessionId,
+      sessionKey: fixture.target.sessionKey,
+      sessionTarget: fixture.target,
+      runtimeContext: fixture.runtimeContext,
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      compacted: false,
+      deferredMaintenance: {
+        kind: "session_transcript_projection",
+        reason: "rebuilding",
+        sessionId: fixture.target.sessionId,
+      },
+    });
+    expect(fixture.stream).not.toHaveBeenCalled();
+    expect(requestPreparedCompaction).not.toHaveBeenCalled();
+    expect(fixture.recordCompaction).not.toHaveBeenCalled();
+    expect(hookRunner.runBeforeCompaction).not.toHaveBeenCalled();
+    expect(hookRunner.runAfterCompaction).not.toHaveBeenCalled();
+    databases.closeOpenClawAgentDatabasesForTest();
+    const reopened = sessions.SessionManager.open(fixture.target);
+    expect(reopened.getEntries()).toEqual(fixture.originalEntries);
+    expect(reopened.buildSessionContext().messages).toEqual(fixture.originalMessages);
+  });
+
   it.each([
     { operation: "summary", partial: false, threadId: "thread-route" },
     { operation: "summary", partial: true, threadId: 0 },

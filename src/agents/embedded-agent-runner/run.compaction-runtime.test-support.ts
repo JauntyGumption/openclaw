@@ -303,6 +303,7 @@ async function createRecoveryFixture(state: OpenClawTestState, options: FixtureO
         }),
         prepareCompactedTranscriptRetry: sessionPromptState.prepareCompactedTranscriptRetry,
         armPostCompactionGuard,
+        withGlobalCapacityYielded: async <T>(wait: () => Promise<T>) => await wait(),
       };
       if (kind === "timeout") {
         return recoverEmbeddedRunTimeout({

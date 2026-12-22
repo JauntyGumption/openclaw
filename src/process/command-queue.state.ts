@@ -13,6 +13,8 @@ export type QueuePriority = -1 | 0 | 1;
 
 export type QueueEntry = {
   queued?: true;
+  /** Enqueue-time caller context; optional for queued entries preserved across module reloads. */
+  runInAsyncContext?: <T>(run: () => T) => T;
   task: (marker: CommandLaneTaskMarker) => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;

@@ -218,6 +218,9 @@ function makeInput(overrides: RecoveryInputOverrides = {}): RecoveryInput {
     armPostCompactionGuard: vi.fn(),
     usageAccumulator: createUsageAccumulator(),
     ...overrides,
+    withGlobalCapacityYielded:
+      overrides.withGlobalCapacityYielded ??
+      (async <T>(wait: () => Promise<T>): Promise<T> => await wait()),
     attempt,
   };
   return input;

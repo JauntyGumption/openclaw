@@ -5,8 +5,25 @@ import {
   clearConfigCache,
   clearRuntimeConfigSnapshot,
 } from "openclaw/plugin-sdk/runtime-config-snapshot";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const runtimeMocks = vi.hoisted(() => ({
+  afterTranscriptStats: undefined as (() => void) | undefined,
+}));
+
+vi.mock("./openclaw-runtime-session.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./openclaw-runtime-session.js")>();
+  return {
+    ...actual,
+    readTranscriptStatsSync: (...args: Parameters<typeof actual.readTranscriptStatsSync>) => {
+      const stats = actual.readTranscriptStatsSync(...args);
+      runtimeMocks.afterTranscriptStats?.();
+      return stats;
+    },
+  };
+});
 import {
+  readTranscriptStatsSync,
   replaceTranscriptEventsSync,
   upsertSessionEntryCore,
 } from "../../../../src/config/sessions/session-accessor.js";
@@ -23,6 +40,7 @@ let previousStateDir: string | undefined;
 let previousConfigPath: string | undefined;
 
 beforeEach(() => {
+  runtimeMocks.afterTranscriptStats = undefined;
   tmpDir = fsSync.mkdtempSync(path.join(os.tmpdir(), "qmd-session-parts-test-"));
   previousStateDir = process.env.OPENCLAW_STATE_DIR;
   previousConfigPath = process.env.OPENCLAW_CONFIG_PATH;
@@ -50,6 +68,83 @@ afterEach(() => {
 });
 
 describe("QMD SQLite session parts", () => {
+  it("refuses an oversized SQLite source before raw-delta traversal", async () => {
+    const scope = {
+      agentId: "main",
+      sessionId: "oversized",
+      sessionKey: "agent:main:chat:oversized",
+      storePath: path.join(tmpDir, "agents", "main", "sessions", "sessions.json"),
+    };
+    const observedAt = Date.parse("2026-10-08T00:00:00.000Z");
+    await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: observedAt });
+    expect(
+      replaceTranscriptEventsSync(scope, [
+        {
+          type: "message",
+          timestamp: observedAt,
+          message: { role: "user", content: "oversized" },
+        },
+      ]),
+    ).toBe(true);
+
+    const iterator = buildQmdSqliteSessionParts(scope.sessionKey, {
+      ...scope,
+      maxSourceBytes: 1,
+      updatedAtMs: observedAt,
+    });
+
+    await expect(iterator.next()).rejects.toThrow("SQLite session transcript source is");
+  });
+
+  it("rejects below-threshold growth before loading or yielding the oversized row set", async () => {
+    const scope = {
+      agentId: "main",
+      sessionId: "first-page-growth",
+      sessionKey: "agent:main:chat:first-page-growth",
+      storePath: path.join(tmpDir, "agents", "main", "sessions", "sessions.json"),
+    };
+    await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+    expect(
+      replaceTranscriptEventsSync(scope, [
+        { type: "message", message: { role: "user", content: "first" } },
+        { type: "message", message: { role: "assistant", content: "second" } },
+      ]),
+    ).toBe(true);
+    expect(readTranscriptStatsSync(scope).sizeBytes).toBeLessThan(8 * 1024 * 1024);
+
+    runtimeMocks.afterTranscriptStats = () => {
+      runtimeMocks.afterTranscriptStats = undefined;
+      expect(
+        replaceTranscriptEventsSync(scope, [
+          {
+            type: "message",
+            message: { role: "user", content: "x".repeat(384 * 1024) },
+          },
+        ]),
+      ).toBe(true);
+    };
+
+    let observedMessages = 0;
+    const yielded = [];
+    const collect = async () => {
+      for await (const part of buildQmdSqliteSessionParts(scope.sessionKey, {
+        ...scope,
+        generatedByDreamingNarrative: false,
+        generatedByCronRun: false,
+        maxPartBytes: 1,
+        onTranscriptMessage: () => {
+          observedMessages += 1;
+        },
+      })) {
+        yielded.push(part);
+      }
+    };
+
+    await expect(collect()).rejects.toThrow("transcript traversal exceeded admitted");
+    expect(observedMessages).toBe(0);
+    expect(yielded).toEqual([]);
+  });
+
   it("preserves whole-session export semantics across bounded pages and parts", async () => {
     const scope = {
       agentId: "main",
@@ -156,6 +251,113 @@ describe("QMD SQLite session parts", () => {
     expect(parts.flatMap((part) => part.lineMap)).toEqual(whole?.lineMap);
     expect(parts.flatMap((part) => part.messageTimestampsMs)).toEqual(whole?.messageTimestampsMs);
     expect(parts.flatMap((part) => part.lineProvenance)).toEqual(whole?.lineProvenance);
+  });
+
+  it.each([
+    ["exact", 2, false],
+    ["plus one", 3, true],
+  ])("enforces the raw record limit at %s", async (_label, recordCount, shouldReject) => {
+    const scope = {
+      agentId: "main",
+      sessionId: `record-limit-${recordCount}`,
+      sessionKey: `agent:main:chat:record-limit-${recordCount}`,
+      storePath: path.join(tmpDir, "agents", "main", "sessions", "sessions.json"),
+    };
+    await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+    expect(
+      replaceTranscriptEventsSync(
+        scope,
+        Array.from({ length: recordCount }, (_, index) => ({
+          type: "message",
+          id: `record-${index}`,
+          message: { role: "user", content: `record ${index}` },
+        })),
+      ),
+    ).toBe(true);
+
+    const collect = async () => {
+      const parts = [];
+      for await (const part of buildQmdSqliteSessionParts(scope.sessionKey, {
+        ...scope,
+        generatedByDreamingNarrative: false,
+        generatedByCronRun: false,
+        maxJsonlRecords: 2,
+      })) {
+        parts.push(part);
+      }
+      return parts;
+    };
+
+    if (shouldReject) {
+      await expect(collect()).rejects.toThrow("exceeded 2 JSONL records");
+    } else {
+      await expect(collect()).resolves.toHaveLength(1);
+    }
+  });
+
+  it.each([
+    ["exact", 7, false],
+    ["plus one", 6, true],
+  ])("enforces projected content bytes at %s", async (_label, maxContentBytes, shouldReject) => {
+    const scope = {
+      agentId: "main",
+      sessionId: `content-limit-${maxContentBytes}`,
+      sessionKey: `agent:main:chat:content-limit-${maxContentBytes}`,
+      storePath: path.join(tmpDir, "agents", "main", "sessions", "sessions.json"),
+    };
+    await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+    expect(
+      replaceTranscriptEventsSync(scope, [
+        {
+          type: "message",
+          message: { role: "user", content: "x" },
+        },
+      ]),
+    ).toBe(true);
+
+    const iterator = buildQmdSqliteSessionParts(scope.sessionKey, {
+      ...scope,
+      generatedByDreamingNarrative: false,
+      generatedByCronRun: false,
+      maxContentBytes,
+    });
+    if (shouldReject) {
+      await expect(iterator.next()).rejects.toThrow("content exceeded 6 bytes");
+    } else {
+      await expect(iterator.next()).resolves.toMatchObject({
+        done: false,
+        value: { content: "User: x" },
+      });
+    }
+  });
+
+  it("propagates cancellation during record traversal before yielding a part", async () => {
+    const scope = {
+      agentId: "main",
+      sessionId: "cancel-before-part",
+      sessionKey: "agent:main:chat:cancel-before-part",
+      storePath: path.join(tmpDir, "agents", "main", "sessions", "sessions.json"),
+    };
+    await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+    expect(
+      replaceTranscriptEventsSync(scope, [
+        {
+          type: "message",
+          message: { role: "user", content: "must not be yielded" },
+        },
+      ]),
+    ).toBe(true);
+    const controller = new AbortController();
+    const iterator = buildQmdSqliteSessionParts(scope.sessionKey, {
+      ...scope,
+      generatedByDreamingNarrative: false,
+      generatedByCronRun: false,
+      maxPartBytes: 1024,
+      onTranscriptMessage: () => controller.abort(new Error("cancel traversal")),
+      signal: controller.signal,
+    });
+
+    await expect(iterator.next()).rejects.toThrow("cancel traversal");
   });
 
   it("fails the multipart export when the transcript generation changes between pages", async () => {

@@ -9,7 +9,11 @@ import {
   getAgentRunContext,
   retainQueuedAgentRunContext,
 } from "../../../infra/agent-run-registry.js";
-import { enqueueCommandInLane, getCommandLaneSnapshot } from "../../../process/command-queue.js";
+import {
+  enqueueCommandInLane,
+  getCommandLaneSnapshot,
+  withCurrentCommandLaneCapacityYielded,
+} from "../../../process/command-queue.js";
 import type { CommandQueueEnqueueOptions } from "../../../process/command-queue.types.js";
 import { withSessionPlacementTurnAdmission } from "../../session-placement-admission.js";
 import type { EmbeddedAgentRunResult } from "../types.js";
@@ -18,6 +22,7 @@ import {
   resolveEmbeddedRunLaneTimeoutMs,
   resolveEmbeddedRunSessionLanePolicy,
   shouldNoteLaneWait,
+  withEmbeddedRunLaneProgressHeartbeat,
   withEmbeddedRunLaneTimeout,
 } from "./lane-runtime.js";
 import type { RunEmbeddedAgentParams } from "./params.js";
@@ -265,6 +270,37 @@ export function createEmbeddedRunLaneController<TParams extends LaneParams>(opti
       releaseQueuedContext("abandoned");
     });
   };
+  const withGlobalCapacityYielded = async <T>(wait: () => Promise<T>): Promise<T> => {
+    const params = options.getParams();
+    if (params.enqueue) {
+      throw new Error(
+        "Deferred maintenance cannot yield global capacity through a custom queue injection",
+      );
+    }
+    params.replyOperation?.markWaitingForGlobalLane();
+    try {
+      const reacquireOptions = {
+        ...withLaneTimeout(
+          withRunLaneWait({
+            priority: sessionLanePolicy.priority,
+            onQueued: noteCapacityWait,
+          }),
+        ),
+        assertResume: () => {
+          endCapacityWait();
+          throwIfAborted();
+          assertAgentRunLifecycleGenerationCurrent(options.getLifecycleGeneration());
+        },
+      };
+      return await withEmbeddedRunLaneProgressHeartbeat(noteLaneTaskProgress, () =>
+        withCurrentCommandLaneCapacityYielded(wait, reacquireOptions),
+      );
+    } finally {
+      endCapacityWait();
+      options.getParams().replyOperation?.markGlobalLaneWaitEnded();
+      options.getParams().onLaneWait?.({ waitMs: 0, queuedAhead: 0, waiting: false });
+    }
+  };
 
   return {
     enqueueGlobal,
@@ -273,5 +309,6 @@ export function createEmbeddedRunLaneController<TParams extends LaneParams>(opti
     laneTaskReleaseController,
     noteLaneTaskProgress,
     throwIfAborted,
+    withGlobalCapacityYielded,
   };
 }

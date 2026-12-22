@@ -1,3 +1,8 @@
+import fs from "node:fs";
+import path from "node:path";
+import { resolvePrivateSqliteSnapshotStagingRoot } from "../infra/sqlite-private-directory.js";
+import { cleanupStaleSqliteSnapshotDirectories } from "../infra/sqlite-readonly-stale-cleanup.js";
+import { evaluateOpenClawDatabaseVerifySnapshotCapacity } from "./openclaw-database-verify-capacity.js";
 import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "./openclaw-state-db-contract.js";
 
 const DATABASE_VERIFY_CHILD_ARG = "--openclaw-database-verify-child";
@@ -31,6 +36,36 @@ function formatVerifyError(error: unknown): string {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 }
 
+function resolveExistingFilesystemPath(pathname: string): string {
+  let candidate = pathname;
+  while (!fs.existsSync(candidate)) {
+    const parent = path.dirname(candidate);
+    if (parent === candidate) {
+      return candidate;
+    }
+    candidate = parent;
+  }
+  return candidate;
+}
+
+function inspectSnapshotCapacity(pathname: string): { ok: true } | { error: string; ok: false } {
+  const stagingRoot = resolvePrivateSqliteSnapshotStagingRoot();
+  cleanupStaleSqliteSnapshotDirectories(stagingRoot);
+  const sourceBytes = fs.statSync(pathname, { bigint: true }).size;
+  const stats = fs.statfsSync(resolveExistingFilesystemPath(stagingRoot), { bigint: true });
+  const capacity = evaluateOpenClawDatabaseVerifySnapshotCapacity({
+    availableBytes: stats.bavail * stats.bsize,
+    sourceBytes,
+  });
+  if (capacity.ok) {
+    return { ok: true };
+  }
+  return {
+    error: `SQLite integrity verification snapshot skipped before staging: sourceBytes=${capacity.sourceBytes} snapshotBytes=${capacity.snapshotBytes} minimumFreeBytes=${capacity.minimumFreeBytes} requiredAvailableBytes=${capacity.requiredAvailableBytes} availableBytes=${capacity.availableBytes} stagingRoot=${stagingRoot}`,
+    ok: false,
+  };
+}
+
 async function verifyOpenClawDatabase(
   target: OpenClawDatabaseVerifyTarget,
 ): Promise<OpenClawDatabaseVerifyResult> {
@@ -43,6 +78,15 @@ async function verifyOpenClawDatabase(
   let database: import("node:sqlite").DatabaseSync | undefined;
   let result = await (async (): Promise<OpenClawDatabaseVerifyResult> => {
     try {
+      const capacity = inspectSnapshotCapacity(target.path);
+      if (!capacity.ok) {
+        return {
+          path: target.path,
+          ok: false,
+          error: capacity.error,
+          terminal: false,
+        };
+      }
       const prepared = await location.prepareSqliteReadOnlyLocationInProcess(target.path, {
         ownerPid: process.ppid,
       });

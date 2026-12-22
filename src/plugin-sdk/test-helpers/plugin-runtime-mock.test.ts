@@ -3,6 +3,7 @@
  */
 import { createPluginRuntimeMock } from "openclaw/plugin-sdk/plugin-test-runtime";
 import { describe, expect, it, vi } from "vitest";
+import { createTestInboundDebounceFlush } from "./plugin-runtime-mock.js";
 
 describe("createPluginRuntimeMock", () => {
   it("clones the initializer callback input and applies its final extension patch", async () => {
@@ -50,6 +51,23 @@ describe("createPluginRuntimeMock", () => {
 
     expect(debouncer.cancelKey("key")).toBe(false);
     expect(vi.isMockFunction(debouncer.cancelKey)).toBe(true);
+  });
+
+  it("preserves heartbeat cadence through the inbound debounce test helper", async () => {
+    const onDeferredHeartbeat = vi.fn();
+    let cadence: number | undefined;
+    const flush = createTestInboundDebounceFlush({
+      lifecycle: { onDeferredHeartbeat, deferredHeartbeatIntervalMs: 45 },
+      dispatch: async (lifecycle) => {
+        cadence = lifecycle.deferredHeartbeatIntervalMs;
+        lifecycle.onDeferredHeartbeat?.();
+      },
+    });
+
+    await flush.completion;
+
+    expect(cadence).toBe(45);
+    expect(onDeferredHeartbeat).toHaveBeenCalledOnce();
   });
 
   it("tracks channel runtime contexts through the mock registry", () => {

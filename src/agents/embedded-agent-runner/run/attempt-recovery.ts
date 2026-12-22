@@ -315,6 +315,7 @@ export async function recoverEmbeddedRunAttempt(input: {
     }),
     prepareCompactedTranscriptRetry: sessionPromptState.prepareCompactedTranscriptRetry,
     armPostCompactionGuard: input.armPostCompactionGuard,
+    withGlobalCapacityYielded: runInput.laneController.withGlobalCapacityYielded,
     usageAccumulator: input.usageAccumulator,
   };
   if (

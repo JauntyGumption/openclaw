@@ -28,6 +28,27 @@ describeTelegramDispatch("dispatchTelegramMessage pipeline-init", () => {
     );
   });
 
+  it("preserves durable-owner heartbeat cadence in reply options", async () => {
+    const onDeferredHeartbeat = vi.fn();
+
+    await dispatchWithContext({
+      context: createContext(),
+      turnAdoptionLifecycle: {
+        abortSignal: new AbortController().signal,
+        onAdopted: vi.fn(),
+        onDeferred: vi.fn(),
+        onDeferredHeartbeat,
+        deferredHeartbeatIntervalMs: 45,
+        onAbandoned: vi.fn(),
+      },
+    });
+
+    const call = dispatchReplyWithBufferedBlockDispatcher.mock.calls[0]?.[0];
+    expect(call?.replyOptions?.turnAdoptionLifecycle?.deferredHeartbeatIntervalMs).toBe(45);
+    call?.replyOptions?.turnAdoptionLifecycle?.onDeferredHeartbeat?.();
+    expect(onDeferredHeartbeat).toHaveBeenCalledOnce();
+  });
+
   it("does not enter the reply pipeline after the durable owner aborts", async () => {
     const abortController = new AbortController();
     abortController.abort(new Error("handler-timeout"));

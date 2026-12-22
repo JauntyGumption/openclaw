@@ -108,7 +108,10 @@ async function recoverAfterTransportDrop(scenario: TransportDropScenario = {}) {
       },
       resolvedSessionKey: "agent:main:transport-drop",
       startedAtMs: Date.now(),
-      laneController: { throwIfAborted: vi.fn() },
+      laneController: {
+        throwIfAborted: vi.fn(),
+        withGlobalCapacityYielded: async <T>(wait: () => Promise<T>) => await wait(),
+      },
     },
     preparedRuntime: {
       provider: "openai",
@@ -398,6 +401,10 @@ describe("recoverEmbeddedRunAttempt", () => {
         },
         resolvedSessionKey: "agent:main:compaction-failure",
         startedAtMs: Date.now(),
+        laneController: {
+          throwIfAborted: vi.fn(),
+          withGlobalCapacityYielded: async <T>(wait: () => Promise<T>) => await wait(),
+        },
       },
       preparedRuntime: {
         provider: "openai",

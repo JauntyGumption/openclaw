@@ -69,6 +69,50 @@ describe("plugin-sdk/channel-ingress-runtime", () => {
     expect(second.onCancelled).toHaveBeenCalledOnce();
   });
 
+  it("tolerates legacy sources without an adoption-finalizing callback", () => {
+    const onAdoptionFinalizing = vi.fn();
+    const createLifecycle = (includeFinalizing: boolean) => ({
+      abortSignal: new AbortController().signal,
+      onAdopted: vi.fn(async () => {}),
+      onDeferred: vi.fn(),
+      onAbandoned: vi.fn(async () => {}),
+      ...(includeFinalizing ? { onAdoptionFinalizing } : {}),
+    });
+    const combined = fanInChannelIngressLifecycles([
+      createLifecycle(true),
+      createLifecycle(false),
+    ]).lifecycle;
+
+    expect(() => combined?.onAdoptionFinalizing()).not.toThrow();
+    expect(onAdoptionFinalizing).toHaveBeenCalledOnce();
+  });
+
+  it("uses the fastest source heartbeat cadence and fans each tick out once", () => {
+    const createLifecycle = (deferredHeartbeatIntervalMs: number | undefined) => ({
+      abortSignal: new AbortController().signal,
+      onAdopted: vi.fn(async () => {}),
+      onDeferred: vi.fn(),
+      onDeferredHeartbeat: vi.fn(),
+      deferredHeartbeatIntervalMs,
+      onAdoptionFinalizing: vi.fn(),
+      onAbandoned: vi.fn(async () => {}),
+    });
+    const slower = createLifecycle(90);
+    const unspecified = createLifecycle(undefined);
+    const faster = createLifecycle(30);
+
+    const combined = fanInChannelIngressLifecycles([slower, unspecified, faster]).lifecycle;
+
+    expect(
+      (combined as { deferredHeartbeatIntervalMs?: number } | undefined)
+        ?.deferredHeartbeatIntervalMs,
+    ).toBe(30);
+    combined?.onDeferredHeartbeat?.();
+    expect(slower.onDeferredHeartbeat).toHaveBeenCalledOnce();
+    expect(unspecified.onDeferredHeartbeat).toHaveBeenCalledOnce();
+    expect(faster.onDeferredHeartbeat).toHaveBeenCalledOnce();
+  });
+
   it("settles or abandons claims that no reply lane adopted", async () => {
     const adopted = vi.fn(async () => {});
     const failed = vi.fn(async () => {});

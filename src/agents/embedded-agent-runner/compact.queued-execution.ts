@@ -37,6 +37,7 @@ import {
   compactContextEngineWithSafetyTimeout,
   resolveCompactionTimeoutMs,
 } from "./compaction-safety-timeout.js";
+import { resolveCompactionSessionContextLimits } from "./compaction-session-context-limits.js";
 import {
   acceptCompactionSuccessor,
   type AcceptedCompactionSuccessor,
@@ -197,7 +198,6 @@ export async function executeQueuedContextEngineCompaction(input: {
         checkpointSnapshot = engineOwnsCompaction
           ? await compactionCheckpointStore.captureSnapshot({
               sessionFile: params.sessionFile,
-              sessionManager: SessionManager.open(runtimeTarget),
               sessionTarget: runtimeTarget,
             })
           : null;
@@ -385,10 +385,10 @@ export async function executeQueuedContextEngineCompaction(input: {
               expected,
               params.abortSignal,
             );
-            const sessionManager = SessionManager.open(
-              postCompactionSessionTarget,
-              resolvedWorkspaceDir,
-            );
+            const sessionManager = SessionManager.openBounded(postCompactionSessionTarget, {
+              ...resolveCompactionSessionContextLimits(),
+              cwd: resolvedWorkspaceDir,
+            });
             await runContextEngineMaintenance({
               contextEngine,
               sessionId: postCompactionSessionId,

@@ -120,118 +120,125 @@ export abstract class QmdManagerSearch extends QmdManagerSearchSupport {
     const mcporterEnabled = this.qmd.mcporter.enabled;
     const runSearchAttempt = async (
       allowMissingCollectionRepair: boolean,
-    ): Promise<QmdQueryResult[]> => {
-      let attemptedCombinedCollectionFilter = false;
-      try {
-        if (mcporterEnabled) {
-          const minScore = opts?.minScore ?? 0;
-          const toolSelection = explicitSearchTool
-            ? { tool: explicitSearchTool, explicitToolOverride: true as const }
-            : {
-                tool: this.commands.resolveMcpTool(qmdSearchCommand),
-                explicitToolOverride: false as const,
-              };
-          const searchParams = {
-            ...toolSelection,
-            searchCommand: qmdSearchCommand,
-            query: trimmed,
-            limit,
-            minScore,
-            signal: searchSignal,
-            reportCommandPhase,
-          };
-          if (collectionNames.length > 1) {
-            return await this.commands.searchAcrossCollections({
+    ): Promise<QmdQueryResult[]> =>
+      await this.withQmdStoreWriteLease(async (lease) => {
+        const commandSignal = lease.signal;
+        let attemptedCombinedCollectionFilter = false;
+        try {
+          if (mcporterEnabled) {
+            const minScore = opts?.minScore ?? 0;
+            const toolSelection = explicitSearchTool
+              ? { tool: explicitSearchTool, explicitToolOverride: true as const }
+              : {
+                  tool: this.commands.resolveMcpTool(qmdSearchCommand),
+                  explicitToolOverride: false as const,
+                };
+            const searchParams = {
+              ...toolSelection,
+              searchCommand: qmdSearchCommand,
+              query: trimmed,
+              limit,
+              minScore,
+              signal: commandSignal,
+              reportCommandPhase,
+            };
+            if (collectionNames.length > 1) {
+              return await this.commands.searchAcrossCollections({
+                ...searchParams,
+                collectionNames,
+              });
+            }
+            return await this.commands.searchViaMcporter({
               ...searchParams,
-              collectionNames,
+              mcporter: this.qmd.mcporter,
+              collection: collectionNames[0],
+              timeoutMs: this.qmd.limits.timeoutMs,
             });
           }
-          return await this.commands.searchViaMcporter({
-            ...searchParams,
-            mcporter: this.qmd.mcporter,
-            collection: collectionNames[0],
-            timeoutMs: this.qmd.limits.timeoutMs,
-          });
-        }
-        const collectionGroups = await this.resolveCollectionSearchGroups(
-          collectionNames,
-          searchSignal,
-          debugContext,
-        );
-        this.recordSearchPlanDebug({
-          debugContext,
-          command: qmdSearchCommand,
-          collectionNames,
-          collectionGroups,
-        });
-        attemptedCombinedCollectionFilter = collectionGroups.some((group) => group.length > 1);
-        if (collectionGroups.length > 1) {
-          return await this.runQueryAcrossCollectionGroups(
-            trimmed,
-            limit,
+          const collectionGroups = await this.resolveCollectionSearchGroups(
+            collectionNames,
+            commandSignal,
+            debugContext,
+          );
+          this.recordSearchPlanDebug({
+            debugContext,
+            command: qmdSearchCommand,
+            collectionNames,
             collectionGroups,
-            qmdSearchCommand,
-            searchSignal,
-            reportCommandPhase,
-          );
-        }
-        const args = this.buildSearchArgs(qmdSearchCommand, trimmed, limit);
-        args.push(...this.buildCollectionFilterArgs(collectionGroups[0] ?? collectionNames));
-        return await this.runQmdSearch(args, qmdSearchCommand, searchSignal, reportCommandPhase);
-      } catch (err) {
-        if (allowMissingCollectionRepair && isMissingCollectionSearchError(err)) {
-          throw err;
-        }
-        if (
-          !mcporterEnabled &&
-          qmdSearchCommand !== "query" &&
-          this.isUnsupportedQmdOptionError(err)
-        ) {
-          if (attemptedCombinedCollectionFilter) {
-            await this.markQmdMultiCollectionFiltersUnsupported(debugContext);
-          }
-          effectiveSearchMode = "query";
-          searchFallbackReason = "unsupported-search-flags";
-          qmdManagerLog.warn(
-            `qmd ${qmdSearchCommand} does not support configured flags; retrying search with qmd query`,
-          );
-          try {
-            const collectionGroups = await this.resolveCollectionSearchGroups(
-              collectionNames,
-              searchSignal,
-              debugContext,
-            );
-            this.recordSearchPlanDebug({
-              debugContext,
-              command: "query",
-              collectionNames,
+          });
+          attemptedCombinedCollectionFilter = collectionGroups.some((group) => group.length > 1);
+          if (collectionGroups.length > 1) {
+            return await this.runQueryAcrossCollectionGroups(
+              trimmed,
+              limit,
               collectionGroups,
-            });
-            if (collectionGroups.length > 1) {
-              return await this.runQueryAcrossCollectionGroups(
-                trimmed,
-                limit,
+              qmdSearchCommand,
+              commandSignal,
+              reportCommandPhase,
+            );
+          }
+          const args = this.buildSearchArgs(qmdSearchCommand, trimmed, limit);
+          args.push(...this.buildCollectionFilterArgs(collectionGroups[0] ?? collectionNames));
+          return await this.runQmdSearch(args, qmdSearchCommand, commandSignal, reportCommandPhase);
+        } catch (err) {
+          if (allowMissingCollectionRepair && isMissingCollectionSearchError(err)) {
+            throw err;
+          }
+          if (
+            !mcporterEnabled &&
+            qmdSearchCommand !== "query" &&
+            this.isUnsupportedQmdOptionError(err)
+          ) {
+            if (attemptedCombinedCollectionFilter) {
+              await this.markQmdMultiCollectionFiltersUnsupported(debugContext);
+            }
+            effectiveSearchMode = "query";
+            searchFallbackReason = "unsupported-search-flags";
+            qmdManagerLog.warn(
+              `qmd ${qmdSearchCommand} does not support configured flags; retrying search with qmd query`,
+            );
+            try {
+              const collectionGroups = await this.resolveCollectionSearchGroups(
+                collectionNames,
+                commandSignal,
+                debugContext,
+              );
+              this.recordSearchPlanDebug({
+                debugContext,
+                command: "query",
+                collectionNames,
                 collectionGroups,
+              });
+              if (collectionGroups.length > 1) {
+                return await this.runQueryAcrossCollectionGroups(
+                  trimmed,
+                  limit,
+                  collectionGroups,
+                  "query",
+                  commandSignal,
+                  reportCommandPhase,
+                );
+              }
+              const fallbackArgs = this.buildSearchArgs("query", trimmed, limit);
+              fallbackArgs.push(
+                ...this.buildCollectionFilterArgs(collectionGroups[0] ?? collectionNames),
+              );
+              return await this.runQmdSearch(
+                fallbackArgs,
                 "query",
-                searchSignal,
+                commandSignal,
                 reportCommandPhase,
               );
+            } catch (fallbackErr) {
+              qmdManagerLog.warn(`qmd query fallback failed: ${String(fallbackErr)}`);
+              throw fallbackErr instanceof Error ? fallbackErr : new Error(String(fallbackErr));
             }
-            const fallbackArgs = this.buildSearchArgs("query", trimmed, limit);
-            fallbackArgs.push(
-              ...this.buildCollectionFilterArgs(collectionGroups[0] ?? collectionNames),
-            );
-            return await this.runQmdSearch(fallbackArgs, "query", searchSignal, reportCommandPhase);
-          } catch (fallbackErr) {
-            qmdManagerLog.warn(`qmd query fallback failed: ${String(fallbackErr)}`);
-            throw fallbackErr instanceof Error ? fallbackErr : new Error(String(fallbackErr));
           }
+          const label = mcporterEnabled ? "mcporter/qmd" : `qmd ${qmdSearchCommand}`;
+          qmdManagerLog.warn(`${label} failed: ${String(err)}`);
+          throw err instanceof Error ? err : new Error(String(err));
         }
-        const label = mcporterEnabled ? "mcporter/qmd" : `qmd ${qmdSearchCommand}`;
-        qmdManagerLog.warn(`${label} failed: ${String(err)}`);
-        throw err instanceof Error ? err : new Error(String(err));
-      }
-    };
+      }, searchSignal);
 
     let parsed: QmdQueryResult[];
     try {

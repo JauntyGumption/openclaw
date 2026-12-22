@@ -4,6 +4,7 @@
  */
 import fs from "node:fs/promises";
 import type { ThinkLevel, ThinkingCatalogEntry } from "../../auto-reply/thinking.js";
+import { isSessionTranscriptProjectionUnavailableError } from "../../config/sessions/session-transcript-projection-error.js";
 import {
   createDiagnosticTraceContext,
   freezeDiagnosticTraceContext,
@@ -127,6 +128,13 @@ export async function prepareDirectCompactionAttempt(
       ok: false,
       compacted: false,
       reason,
+      deferredMaintenance: isSessionTranscriptProjectionUnavailableError(err)
+        ? {
+            kind: "session_transcript_projection",
+            reason: "rebuilding",
+            sessionId: err.sessionId,
+          }
+        : undefined,
       failure: failure
         ? {
             reason: failure.reason,

@@ -141,7 +141,12 @@ describe("QmdMemoryManager collection repair", () => {
     spawnMock.mockImplementation((_cmd: string, args: string[]) => {
       if (args[0] === "update") {
         updateSpawned.resolve();
-        return createMockChild({ autoClose: false });
+        const child = createMockChild({ autoClose: false });
+        child.kill = vi.fn((signal?: NodeJS.Signals) => {
+          queueMicrotask(() => child.closeWith(null));
+          return signal !== undefined;
+        });
+        return child;
       }
       return createMockChild();
     });

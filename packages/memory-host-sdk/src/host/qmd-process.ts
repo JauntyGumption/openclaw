@@ -188,9 +188,8 @@ export async function runCliCommand(params: {
   discardStdout?: boolean;
   /**
    * Caller-owned cancellation. When the signal aborts, the spawned child is
-   * killed immediately and the call rejects, so a caller that already stopped
-   * waiting (for example after its own deadline) does not leave an orphaned
-   * process running for the full command timeout.
+   * killed immediately. The call rejects only after the child closes so owners
+   * of a surrounding index lease cannot release it while the process is alive.
    */
   signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string }> {
@@ -212,6 +211,7 @@ export async function runCliCommand(params: {
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let settled = false;
+    let terminationError: Error | null = null;
     const discardStdout = params.discardStdout === true;
     // Let the streams carry partial UTF-8 sequences across pipe chunks before
     // qmd JSON, paths, or diagnostics reach the character-based output cap.
@@ -221,17 +221,25 @@ export async function runCliCommand(params: {
     child.stderr.setEncoding("utf8");
     const timeoutMs =
       params.timeoutMs === undefined ? undefined : resolveSafeTimeoutDelayMs(params.timeoutMs);
-    const timer = timeoutMs
-      ? setTimeout(() => {
-          void signalQmdProcessTree(child, "SIGKILL");
-          settle(() =>
-            reject(new Error(`${params.commandSummary} timed out after ${timeoutMs}ms`)),
-          );
-        }, timeoutMs)
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const terminate = (error: Error) => {
+      if (terminationError) {
+        return;
+      }
+      terminationError = error;
+      if (timer) {
+        clearTimeout(timer);
+      }
+      void signalQmdProcessTree(child, "SIGKILL");
+    };
+    timer = timeoutMs
+      ? setTimeout(
+          () => terminate(new Error(`${params.commandSummary} timed out after ${timeoutMs}ms`)),
+          timeoutMs,
+        )
       : null;
     const onAbort = () => {
-      void signalQmdProcessTree(child, "SIGKILL");
-      settle(() => reject(abortReason(signal, params.commandSummary)));
+      terminate(abortReason(signal, params.commandSummary));
     };
     function settle(run: () => void): void {
       if (settled) {
@@ -264,21 +272,21 @@ export async function runCliCommand(params: {
     // Node.js throws an uncaught exception that crashes the process.
     for (const streamName of ["stdout", "stderr"] as const) {
       child[streamName].on("error", (error: Error) => {
-        if (settled) {
+        if (settled || terminationError) {
           return;
         }
-        void signalQmdProcessTree(child, "SIGKILL");
-        settle(() =>
-          reject(
-            new Error(`${params.commandSummary} ${streamName} error: ${error.message}`, {
-              cause: error,
-            }),
-          ),
+        terminate(
+          new Error(`${params.commandSummary} ${streamName} error: ${error.message}`, {
+            cause: error,
+          }),
         );
       });
     }
 
     child.on("error", (err) => {
+      if (terminationError) {
+        return;
+      }
       if (timer) {
         clearTimeout(timer);
       }
@@ -289,6 +297,10 @@ export async function runCliCommand(params: {
         clearTimeout(timer);
       }
       settle(() => {
+        if (terminationError) {
+          reject(terminationError);
+          return;
+        }
         if (!discardStdout && (stdoutTruncated || stderrTruncated)) {
           reject(
             new Error(

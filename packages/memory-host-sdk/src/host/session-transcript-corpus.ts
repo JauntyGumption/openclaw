@@ -28,8 +28,12 @@ type SessionTranscriptCorpusArtifactKind =
   | "archive-artifact";
 
 export type SessionTranscriptCorpusOptions = {
+  /** Include canonical source revisions for consumers that need change detection. */
+  includeContentRevisions?: boolean;
   /** Include rotated SQLite transcript identities retained behind current logical sessions. */
   includeRetainedSqlite?: boolean;
+  /** Avoid joining the writable agent database lifecycle during metadata-only inspection. */
+  readOnly?: boolean;
 };
 
 export type SessionTranscriptCorpusEntry = {
@@ -202,6 +206,7 @@ function toSessionStoreCorpusEntry(
   storePath: string,
   summary: SessionEntrySummary,
   cronGeneratedSessionKeys: ReadonlySet<string>,
+  includeContentRevision: boolean,
 ): SessionTranscriptCorpusEntry | null {
   const sessionId = summary.entry.sessionId?.trim();
   if (!sessionId) {
@@ -213,12 +218,14 @@ function toSessionStoreCorpusEntry(
     summary.entry,
     cronGeneratedSessionKeys,
   );
-  const contentRevision = sqliteContentRevision({
-    agentId,
-    sessionId,
-    ...(sessionKey ? { sessionKey } : {}),
-    storePath,
-  });
+  const contentRevision = includeContentRevision
+    ? sqliteContentRevision({
+        agentId,
+        sessionId,
+        ...(sessionKey ? { sessionKey } : {}),
+        storePath,
+      })
+    : undefined;
   return {
     agentId,
     artifactKind: "active-session",
@@ -241,6 +248,7 @@ function toRetainedSessionCorpusEntry(
   sessionKey: string,
   storePath: string,
   cronGeneratedSessionKeys: ReadonlySet<string>,
+  includeContentRevision: boolean,
 ): SessionTranscriptCorpusEntry | null {
   // Retained rows predate the current logical session entry. Only rows whose
   // exclusion-sensitive ownership was captured may enter historical ingestion.
@@ -253,12 +261,14 @@ function toRetainedSessionCorpusEntry(
     return null;
   }
   const classification = classifySessionEntry(sessionKey, instance.entry, cronGeneratedSessionKeys);
-  const contentRevision = sqliteContentRevision({
-    agentId,
-    sessionId: instance.sessionId,
-    ...(sessionKey ? { sessionKey } : {}),
-    storePath,
-  });
+  const contentRevision = includeContentRevision
+    ? sqliteContentRevision({
+        agentId,
+        sessionId: instance.sessionId,
+        ...(sessionKey ? { sessionKey } : {}),
+        storePath,
+      })
+    : undefined;
   return {
     agentId,
     artifactKind: "retained-session",
@@ -298,9 +308,10 @@ function toArtifactCorpusEntry(
   agentId: string,
   artifactPath: string,
   sessionId: string,
+  includeContentRevision: boolean,
   primaryEntry?: SessionTranscriptCorpusEntry,
 ): SessionTranscriptCorpusEntry {
-  const contentRevision = fileContentRevision(artifactPath);
+  const contentRevision = includeContentRevision ? fileContentRevision(artifactPath) : undefined;
   return {
     agentId,
     artifactKind: "archive-artifact",
@@ -338,9 +349,11 @@ export function listSessionTranscriptCorpusEntriesForAgentSync(
   const artifactDirsByPath = new Map<string, string>();
   rememberArtifactDir(artifactDirsByPath, sessionsDir);
   rememberArtifactDir(artifactDirsByPath, resolveSessionTranscriptsDirForAgent(normalizedAgentId));
+  const includeContentRevision = options.includeContentRevisions !== false;
   const sessionEntries = listSessionEntries({
     agentId: normalizedAgentId,
     hydrateSkillPromptRefs: false,
+    readOnly: options.readOnly === true,
     storePath,
   });
   const retainedInstances = options.includeRetainedSqlite
@@ -373,6 +386,7 @@ export function listSessionTranscriptCorpusEntriesForAgentSync(
       storePath,
       summary,
       cronGeneratedSessionKeys,
+      includeContentRevision,
     );
     if (!entry) {
       continue;
@@ -410,6 +424,7 @@ export function listSessionTranscriptCorpusEntriesForAgentSync(
         sessionKey,
         storePath,
         cronGeneratedSessionKeys,
+        includeContentRevision,
       );
       if (entry?.transcriptSource === "sqlite") {
         corpusEntries.push(entry);
@@ -437,7 +452,13 @@ export function listSessionTranscriptCorpusEntriesForAgentSync(
         continue;
       }
       corpusEntries.push(
-        toArtifactCorpusEntry(normalizedAgentId, artifactPath, primarySessionId, primaryEntry),
+        toArtifactCorpusEntry(
+          normalizedAgentId,
+          artifactPath,
+          primarySessionId,
+          includeContentRevision,
+          primaryEntry,
+        ),
       );
     }
   }

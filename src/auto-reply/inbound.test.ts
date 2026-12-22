@@ -916,6 +916,39 @@ describe("createInboundDebouncer", () => {
     expect(completed).toEqual(["2", "1"]);
   });
 
+  it("preserves source heartbeat cadence and forwards each callback once", async () => {
+    const onDeferredHeartbeat = vi.fn();
+    const sourceLifecycle = {
+      onDeferredHeartbeat,
+      deferredHeartbeatIntervalMs: 45,
+    };
+    let forwardedLifecycle:
+      | {
+          onDeferredHeartbeat?: () => void;
+          deferredHeartbeatIntervalMs?: number;
+        }
+      | undefined;
+    const debouncer = createInboundDebouncer<{ key: string; id: string }>({
+      debounceMs: 0,
+      buildKey: (item) => item.key,
+      onFlush: (_items, createFlush) =>
+        createFlush({
+          lifecycle: sourceLifecycle,
+          dispatch: async (lifecycle) => {
+            forwardedLifecycle = lifecycle;
+            lifecycle.onDeferredHeartbeat?.();
+            await lifecycle.onAdopted();
+          },
+        }),
+    });
+
+    await debouncer.enqueue({ key: "a", id: "heartbeat" });
+    await debouncer.drain();
+
+    expect(forwardedLifecycle?.deferredHeartbeatIntervalMs).toBe(45);
+    expect(onDeferredHeartbeat).toHaveBeenCalledOnce();
+  });
+
   it("hands pre-admission completion failures to the source lifecycle once", async () => {
     const sessionError = new Error("Session changed while starting work. Retry.");
     const onFailed = vi.fn(async () => {});

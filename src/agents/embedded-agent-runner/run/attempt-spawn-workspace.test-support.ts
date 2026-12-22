@@ -86,7 +86,7 @@ type SessionManagerMocks = {
   clearPendingToolResults: UnknownMock;
   reloadPersistedTranscript: UnknownMock;
   clearNextUserMessagePersistenceSuppression: UnknownMock;
-  removeTrailingEntries: UnknownMock;
+  rewindTrailingEntries: UnknownMock;
 };
 type AttemptSpawnWorkspaceHoisted = {
   spawnSubagentDirectMock: UnknownMock;
@@ -293,7 +293,7 @@ const hoisted = vi.hoisted((): AttemptSpawnWorkspaceHoisted => {
     clearPendingToolResults: vi.fn(),
     reloadPersistedTranscript: vi.fn(),
     clearNextUserMessagePersistenceSuppression: vi.fn(),
-    removeTrailingEntries: vi.fn(() => 0),
+    rewindTrailingEntries: vi.fn(() => 0),
   };
   return {
     spawnSubagentDirectMock,
@@ -460,6 +460,7 @@ vi.mock("../../sessions/index.js", () => {
     SessionManager: {
       inMemory: (...args: unknown[]) => hoisted.sessionManagerOpenMock(...args),
       open: (...args: unknown[]) => hoisted.sessionManagerOpenMock(...args),
+      openBounded: (...args: unknown[]) => hoisted.sessionManagerOpenMock(...args),
     },
   };
 });

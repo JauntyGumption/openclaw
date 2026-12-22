@@ -22,7 +22,7 @@ import {
   hasUnclassifiedSessionTranscriptEvents,
   shouldProjectActiveEvent,
   transcriptEventContextEligibility,
-  type PreparedSessionTranscriptProjection,
+  type PreparedSessionTranscriptActiveRow,
   type TranscriptIndexEntry,
 } from "./session-transcript-projection-rebuild.js";
 import {
@@ -187,18 +187,16 @@ function createWatermarkWriter(db: DatabaseSync, sessionId: string, updateExisti
 }
 
 function createActiveEventInserter(db: DatabaseSync, sessionId: string) {
-  return prepareSqliteQuerySync<PreparedSessionTranscriptProjection["activeRows"][number]>(
-    db,
-    (parameter) =>
-      getIndexKysely(db)
-        .insertInto("session_transcript_active_events")
-        .values({
-          session_id: sessionId,
-          active_position: parameter((row) => row.activePosition),
-          context_eligible: parameter((row) => row.contextEligible),
-          event_seq: parameter((row) => row.eventSeq),
-          message_position: parameter((row) => row.messagePosition),
-        }),
+  return prepareSqliteQuerySync<PreparedSessionTranscriptActiveRow>(db, (parameter) =>
+    getIndexKysely(db)
+      .insertInto("session_transcript_active_events")
+      .values({
+        session_id: sessionId,
+        active_position: parameter((row) => row.activePosition),
+        context_eligible: parameter((row) => row.contextEligible),
+        event_seq: parameter((row) => row.eventSeq),
+        message_position: parameter((row) => row.messagePosition),
+      }),
   );
 }
 

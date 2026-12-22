@@ -514,6 +514,15 @@ describe("runCliCommand", () => {
 
       controller.abort(new Error("memory_search timed out after 15s"));
 
+      let settled = false;
+      void pending
+        .finally(() => {
+          settled = true;
+        })
+        .catch(() => undefined);
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      child.closeWith(null, "SIGKILL");
       await expect(pending).rejects.toThrow("memory_search timed out after 15s");
       expect(spawnMock.mock.calls[0]?.[2]).toMatchObject({ detached: true });
       expect(killProcess).toHaveBeenCalledWith(-7654, "SIGKILL");
@@ -545,11 +554,17 @@ describe("runCliCommand", () => {
       const pending = runQmdCommand({
         timeoutMs: 1,
       });
-      const timeoutAssertion = expect(pending).rejects.toThrow(
-        "qmd query test timed out after 1ms",
-      );
-
-      await timeoutAssertion;
+      await vi.waitFor(() => expect(killProcess).toHaveBeenCalledWith(-8765, "SIGKILL"));
+      let settled = false;
+      void pending
+        .finally(() => {
+          settled = true;
+        })
+        .catch(() => undefined);
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      child.closeWith(null, "SIGKILL");
+      await expect(pending).rejects.toThrow("qmd query test timed out after 1ms");
 
       expect(spawnMock.mock.calls[0]?.[2]).toMatchObject({ detached: true });
       expect(killProcess).toHaveBeenCalledWith(-8765, "SIGKILL");
@@ -567,6 +582,16 @@ describe("runCliCommand", () => {
       timeoutMs: 1,
     });
 
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalledTimes(2));
+    let settled = false;
+    void pending
+      .finally(() => {
+        settled = true;
+      })
+      .catch(() => undefined);
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    child.closeWith(null, "SIGKILL");
     await expect(pending).rejects.toThrow("qmd query test timed out after 1ms");
 
     expect(spawnMock).toHaveBeenNthCalledWith(2, taskkillPath, ["/PID", "12346", "/T", "/F"], {
@@ -587,9 +612,7 @@ describe("runCliCommand", () => {
       timeoutMs: 1,
     });
 
-    const timeoutAssertion = expect(pending).rejects.toThrow("qmd query test timed out after 1ms");
     await vi.advanceTimersByTimeAsync(1);
-    await timeoutAssertion;
     expect(child.kill).not.toHaveBeenCalledWith("SIGKILL");
 
     await vi.advanceTimersByTimeAsync(5_000);
@@ -600,6 +623,16 @@ describe("runCliCommand", () => {
     expect(taskkill.kill).toHaveBeenCalledWith("SIGKILL");
     expect(taskkill.unref).toHaveBeenCalledOnce();
     expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+    let settled = false;
+    void pending
+      .finally(() => {
+        settled = true;
+      })
+      .catch(() => undefined);
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    child.closeWith(null, "SIGKILL");
+    await expect(pending).rejects.toThrow("qmd query test timed out after 1ms");
   });
 
   it.each(["stdout", "stderr"] as const)(
@@ -613,6 +646,15 @@ describe("runCliCommand", () => {
 
       child[streamName].emit("error", streamError);
 
+      let settled = false;
+      void pending
+        .finally(() => {
+          settled = true;
+        })
+        .catch(() => undefined);
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      child.closeWith(null, "SIGKILL");
       await expect(pending).rejects.toMatchObject({
         message: `qmd query test ${streamName} error: ${streamName} EPIPE`,
         cause: streamError,
@@ -634,6 +676,7 @@ describe("runCliCommand", () => {
       child.stderr.emit("error", new Error("stderr later"));
     }).not.toThrow();
 
+    child.closeWith(null, "SIGKILL");
     await expect(pending).rejects.toThrow("qmd query test stdout error: stdout EPIPE");
     expect(child.kill).toHaveBeenCalledOnce();
   });

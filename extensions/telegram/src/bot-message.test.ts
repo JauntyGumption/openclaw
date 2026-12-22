@@ -414,33 +414,48 @@ describe("telegram bot message processor", () => {
         return result;
       },
     );
+    const sourceHeartbeat = vi.fn();
     dispatchTelegramMessage.mockImplementationOnce(async ({ turnAdoptionLifecycle }) => {
+      expect(turnAdoptionLifecycle?.deferredHeartbeatIntervalMs).toBe(45);
+      turnAdoptionLifecycle?.onDeferredHeartbeat?.();
       await turnAdoptionLifecycle?.onAdopted();
       return { kind: "completed" };
     });
     const processMessage = createTelegramMessageProcessor(baseDeps);
     const update = { update_id: 123458 };
 
-    const replay = await runWithTelegramSpooledReplayUpdate(update, async () => {
-      const participant = createTelegramSpooledReplayDeferredParticipant("test:finalizer-order");
-      if (!participant) {
-        throw new Error("expected spooled replay participant");
-      }
-      const settle = participant.settle;
-      participant.settle = (result) => {
-        events.push(`participant:${result.kind}`);
-        settle(result);
-      };
-      return await processSampleMessage(
-        processMessage,
-        { finalizeSpooledReplayResult },
-        { update },
-      );
-    });
+    const replay = await runWithTelegramSpooledReplayUpdate(
+      update,
+      async () => {
+        const participant = createTelegramSpooledReplayDeferredParticipant("test:finalizer-order");
+        if (!participant) {
+          throw new Error("expected spooled replay participant");
+        }
+        const settle = participant.settle;
+        participant.settle = (result) => {
+          events.push(`participant:${result.kind}`);
+          settle(result);
+        };
+        return await processSampleMessage(
+          processMessage,
+          { finalizeSpooledReplayResult },
+          { update },
+        );
+      },
+      {
+        abortSignal: new AbortController().signal,
+        onAdopted: vi.fn(),
+        onDeferred: vi.fn(),
+        onDeferredHeartbeat: sourceHeartbeat,
+        deferredHeartbeatIntervalMs: 45,
+        onAbandoned: vi.fn(),
+      },
+    );
 
     expect(replay.value).toEqual({ kind: "completed" });
     await expect(replay.deferredWork?.task).resolves.toEqual({ kind: "completed" });
     expect(events).toEqual(["finalizer:adopted", "participant:completed"]);
+    expect(sourceHeartbeat).toHaveBeenCalledOnce();
     expect(finalizeSpooledReplayResult).toHaveBeenCalledTimes(1);
   });
 

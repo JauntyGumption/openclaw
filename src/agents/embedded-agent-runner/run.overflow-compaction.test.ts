@@ -164,6 +164,8 @@ function makeRecoveryInput(
     }),
     prepareCompactedTranscriptRetry: vi.fn(async () => {}),
     armPostCompactionGuard: vi.fn(),
+    withGlobalCapacityYielded: async <T>(wait: () => Promise<T>) => await wait(),
+    waitForProjection: vi.fn(async () => {}),
     usageAccumulator: createUsageAccumulator(),
     ...overrides,
   };
@@ -199,6 +201,170 @@ describe("compactEmbeddedRunForRecovery", () => {
       modelId: "gpt-5.5",
       agentDir: "/tmp/main",
     });
+  });
+
+  it("waits for projection readiness and retries one logical compaction exactly once", async () => {
+    const compact = vi
+      .fn<ContextEngine["compact"]>()
+      .mockResolvedValueOnce({
+        ok: false,
+        compacted: false,
+        reason: "Session transcript projection is rebuilding: session-1",
+        deferredMaintenance: {
+          kind: "session_transcript_projection",
+          reason: "rebuilding",
+          sessionId: "session-1",
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        compacted: true,
+        result: { summary: "compacted", tokensBefore: 150_000, tokensAfter: 80_000 },
+      });
+    const adoptCompactionTranscript = vi.fn(async () => undefined);
+    let globalCapacityYieldCount = 0;
+    const withGlobalCapacityYielded = async <T>(wait: () => Promise<T>): Promise<T> => {
+      globalCapacityYieldCount += 1;
+      return await wait();
+    };
+
+    const outcome = await compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        contextEngine: makeContextEngine(compact),
+        adoptCompactionTranscript,
+        withGlobalCapacityYielded,
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-projection-retry",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    expect(outcome.result).toMatchObject({ ok: true, compacted: true });
+    expect(compact).toHaveBeenCalledTimes(2);
+    expect(compact.mock.calls[1]?.[0]).toStrictEqual(compact.mock.calls[0]?.[0]);
+    expect(adoptCompactionTranscript).toHaveBeenCalledOnce();
+    expect(globalCapacityYieldCount).toBe(1);
+  });
+
+  it("returns a second projection deferral without waiting or retrying again", async () => {
+    const deferred = {
+      ok: false as const,
+      compacted: false as const,
+      reason: "Session transcript projection is rebuilding: session-1",
+      deferredMaintenance: {
+        kind: "session_transcript_projection" as const,
+        reason: "rebuilding" as const,
+        sessionId: "session-1",
+      },
+    };
+    const compact = vi.fn<ContextEngine["compact"]>().mockResolvedValue(deferred);
+    const adoptCompactionTranscript = vi.fn(async () => undefined);
+    let globalCapacityYieldCount = 0;
+    const withGlobalCapacityYielded = async <T>(wait: () => Promise<T>): Promise<T> => {
+      globalCapacityYieldCount += 1;
+      return await wait();
+    };
+
+    const outcome = await compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        contextEngine: makeContextEngine(compact),
+        adoptCompactionTranscript,
+        withGlobalCapacityYielded,
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-projection-still-rebuilding",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    expect(outcome.result).toEqual(deferred);
+    expect(compact).toHaveBeenCalledTimes(2);
+    expect(globalCapacityYieldCount).toBe(1);
+    expect(adoptCompactionTranscript).not.toHaveBeenCalled();
+  });
+
+  it("does not retry projection maintenance after caller cancellation", async () => {
+    const controller = new AbortController();
+    const abortReason = new Error("caller cancelled while projection rebuilt");
+    const compact = vi.fn<ContextEngine["compact"]>().mockResolvedValue({
+      ok: false,
+      compacted: false,
+      deferredMaintenance: {
+        kind: "session_transcript_projection",
+        reason: "rebuilding",
+        sessionId: "session-1",
+      },
+    });
+    const adoptCompactionTranscript = vi.fn(async () => undefined);
+
+    const pending = compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        runParams: { ...baseRunParams, abortSignal: controller.signal },
+        contextEngine: makeContextEngine(compact),
+        adoptCompactionTranscript,
+        waitForProjection: vi.fn(async () => controller.abort(abortReason)),
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-projection-cancelled",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    await expect(pending).rejects.toBe(abortReason);
+    expect(compact).toHaveBeenCalledOnce();
+    expect(adoptCompactionTranscript).not.toHaveBeenCalled();
+  });
+
+  it("does not retry projection maintenance after recovery ownership is lost", async () => {
+    const ownerLost = new Error("recovery owner lost");
+    let active = true;
+    const assertRecoveryActive = vi.fn(() => {
+      if (!active) {
+        throw ownerLost;
+      }
+    });
+    const compact = vi.fn<ContextEngine["compact"]>().mockResolvedValue({
+      ok: false,
+      compacted: false,
+      deferredMaintenance: {
+        kind: "session_transcript_projection",
+        reason: "rebuilding",
+        sessionId: "session-1",
+      },
+    });
+    const adoptCompactionTranscript = vi.fn(async () => undefined);
+
+    const pending = compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        assertRecoveryActive,
+        contextEngine: makeContextEngine(compact),
+        adoptCompactionTranscript,
+        waitForProjection: vi.fn(async () => {
+          active = false;
+        }),
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-projection-owner-lost",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    await expect(pending).rejects.toBe(ownerLost);
+    expect(compact).toHaveBeenCalledOnce();
+    expect(adoptCompactionTranscript).not.toHaveBeenCalled();
   });
 
   it("carries locked model, auth, fallback, cache, and overflow facts into compaction", async () => {

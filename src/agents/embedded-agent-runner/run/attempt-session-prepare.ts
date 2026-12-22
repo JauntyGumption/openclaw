@@ -10,6 +10,7 @@ import {
 } from "../../../media/media-facts.js";
 import { getGlobalHookRunner } from "../../../plugins/hook-runner-global.js";
 import type { PluginMetadataSnapshot } from "../../../plugins/plugin-metadata-snapshot.types.js";
+import { isMainSessionRestartRecoveryInputProvenance } from "../../../sessions/input-provenance.js";
 import type { NestedToolActivity } from "../../../sessions/nested-tool-activity.js";
 import { createPreparedEmbeddedAgentSettingsManager } from "../../agent-project-settings.js";
 import {
@@ -360,9 +361,11 @@ export async function prepareEmbeddedAttemptAgentSession(input: {
 type SessionBoundaryAttempt = Pick<
   EmbeddedRunAttemptParams,
   | "config"
+  | "inputProvenance"
   | "onUserMessagePersistenceInvalidated"
   | "operation"
   | "prompt"
+  | "sessionKey"
   | "suppressNextUserMessagePersistence"
   | "trigger"
   | "userTurnTranscriptRecorder"
@@ -389,6 +392,9 @@ export async function prepareEmbeddedAttemptSessionBoundary(input: {
 }> {
   const { activeSession, attempt, isRawModelRun, sessionManager } = input;
   const preserveExactPrompt = isRawModelRun || attempt.operation === "settled-tool-finalization";
+  const preserveRestartRecoveryLeaf = isMainSessionRestartRecoveryInputProvenance(
+    attempt.inputProvenance,
+  );
   if (isRawModelRun) {
     // Raw probes measure only the requested provider prompt. Restored history,
     // queued work, and the normal system prompt would contaminate it.
@@ -396,13 +402,14 @@ export async function prepareEmbeddedAttemptSessionBoundary(input: {
     input.setActiveSessionSystemPrompt("");
   }
 
-  const orphanRepairCandidate = preserveExactPrompt
-    ? undefined
-    : resolveOrphanRepairPlan({
-        sessionManager,
-        prompt: attempt.prompt,
-        trigger: attempt.trigger,
-      });
+  const orphanRepairCandidate =
+    preserveExactPrompt || preserveRestartRecoveryLeaf
+      ? undefined
+      : resolveOrphanRepairPlan({
+          sessionManager,
+          prompt: attempt.prompt,
+          trigger: attempt.trigger,
+        });
   // Admission can persist the turn before prompt preparation intentionally omits it.
   // Prefer the recorder-owned row so orphan repair cannot detach the canonical leaf.
   const currentUserTurnMessage =
@@ -470,14 +477,16 @@ export async function prepareEmbeddedAttemptSessionBoundary(input: {
 
   if (typeof activeSession.agent.convertToLlm === "function") {
     const baseConvertToLlm = activeSession.agent.convertToLlm.bind(activeSession.agent);
-    activeSession.agent.convertToLlm = async (messages) =>
-      await baseConvertToLlm(
-        // Wire-only relocation keeps the request append-only through the active
-        // user turn without changing position-sensitive precheck normalization.
-        relocateCurrentRuntimeContextCarrierToTail(
-          normalizeMessagesForLlmBoundary(messages, buildBoundaryOptions()),
-        ),
-      );
+
+    activeSession.agent.convertToLlm = async (messages) => {
+      const normalized = normalizeMessagesForLlmBoundary(messages, buildBoundaryOptions());
+
+      const projected = relocateCurrentRuntimeContextCarrierToTail(normalized);
+
+      const converted = await baseConvertToLlm(projected);
+
+      return converted;
+    };
   }
 
   return {
@@ -509,6 +518,7 @@ export async function prepareEmbeddedAttemptSessionManager(input: {
   withOwnedTranscriptWrite: WithOwnedTranscriptWrite;
 }) {
   const { attempt } = input;
+
   const transcriptState = await resolveExistingAttemptTranscriptState({
     agentId: input.sessionAgentId,
     config: attempt.config,
@@ -517,6 +527,7 @@ export async function prepareEmbeddedAttemptSessionManager(input: {
     sessionKey: attempt.sessionKey,
     sessionTarget: attempt.sessionTarget,
   });
+
   const transcriptPolicy = resolveAttemptTranscriptPolicy({
     runtimePlan: attempt.runtimePlan,
     runtimePlanModelContext: {
@@ -537,6 +548,7 @@ export async function prepareEmbeddedAttemptSessionManager(input: {
   const preparedUserTurnMessage = attempt.skipPreparedUserTurnMessage
     ? undefined
     : await attempt.userTurnTranscriptRecorder?.resolveMessage();
+
   let latestPersistedUserMessage: AgentMessage | undefined;
   let latestRuntimeUserMessage: AgentMessage | undefined;
   let latestUserTurnTranscriptRecorder = attempt.userTurnTranscriptRecorder;
@@ -608,6 +620,7 @@ export async function prepareEmbeddedAttemptSessionManager(input: {
       },
     },
   );
+
   attempt.promptCacheKey = resolveSessionBoundaryPromptCacheKey({
     api: attempt.model.api,
     boundaryCount: sessionManager.getBoundaryCount(),
@@ -660,6 +673,7 @@ export async function prepareEmbeddedAttemptSessionManager(input: {
       warn: (message) => log.warn(message),
     });
   });
+
   // Bootstrap may repair or migrate transcript rows. Only user writes after
   // preparation can be the active prompt source at the provider boundary.
   latestPersistedUserMessage = undefined;

@@ -119,20 +119,25 @@ async function withPersistentTranscriptFixture(
 ) {
   const { SessionManager } = await import("../sessions/index.js");
   const open = vi.spyOn(SessionManager, "open");
+  const openBounded = vi.spyOn(SessionManager, "openBounded");
   const originalOpen = open.getMockImplementation();
-  if (!originalOpen) {
+  const originalOpenBounded = openBounded.getMockImplementation();
+  if (!originalOpen || !originalOpenBounded) {
     throw new Error("expected the queued fixture's session-manager bridge");
   }
   const hooks: { beforeBranchRead?: () => void } = {};
-  open.mockImplementation((...args) => {
-    const manager = PersistentSessionManager.open(...args);
+  const attachBranchHook = (manager: ReturnType<typeof PersistentSessionManager.open>) => {
     const getBranch = manager.getBranch.bind(manager);
     vi.spyOn(manager, "getBranch").mockImplementation((...branchArgs) => {
       hooks.beforeBranchRead?.();
       return getBranch(...branchArgs);
     });
     return manager;
-  });
+  };
+  open.mockImplementation((...args) => attachBranchHook(PersistentSessionManager.open(...args)));
+  openBounded.mockImplementation((...args) =>
+    attachBranchHook(PersistentSessionManager.openBounded(...args)),
+  );
   try {
     const manager = PersistentSessionManager.open(target(), workspaceDir);
     const entryId = manager.appendMessage({
@@ -150,6 +155,7 @@ async function withPersistentTranscriptFixture(
     });
   } finally {
     open.mockImplementation(originalOpen);
+    openBounded.mockImplementation(originalOpenBounded);
   }
 }
 
@@ -168,6 +174,44 @@ beforeEach(async () => {
 });
 
 describe("queued compaction successor ownership", () => {
+  it("captures an engine-owned checkpoint without opening the full transcript", async () => {
+    const { SessionManager } = await import("../sessions/index.js");
+    const open = vi.spyOn(SessionManager, "open");
+    contextEngineCompactMock.mockResolvedValueOnce({
+      ok: false,
+      compacted: false,
+      reason: "stop after checkpoint capture",
+    });
+
+    await expect(compact(compactParams())).resolves.toMatchObject({
+      ok: false,
+      compacted: false,
+    });
+
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("opens only a bounded successor view for post-compaction maintenance", async () => {
+    const { SessionManager } = await import("../sessions/index.js");
+    const open = vi.spyOn(SessionManager, "open");
+    const openBounded = vi.spyOn(SessionManager, "openBounded");
+
+    await expect(compact(compactParams())).resolves.toMatchObject({
+      ok: true,
+      compacted: true,
+    });
+
+    expect(open).not.toHaveBeenCalled();
+    expect(openBounded).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "successor" }),
+      expect.objectContaining({
+        cwd: workspaceDir,
+        maxBytes: 16 * 1024 * 1024,
+        maxEvents: 10_000,
+      }),
+    );
+  });
+
   it.each([false, true])(
     "commits the successor before observers, with caller abort=%s",
     async (abortAfterCommit) => {

@@ -334,13 +334,15 @@ export abstract class QmdManagerSync extends QmdManagerBase {
     task: (lease: PluginStateLeaseContext) => Promise<T>,
     parentSignal?: AbortSignal,
   ): Promise<T> {
-    // SQLite is the sole coordinator; never dual-lock sidecars. One per-agent
-    // lease guards every write to index.sqlite while agents remain parallel.
+    // SQLite is the sole coordinator; never dual-lock sidecars. QMD 2.5.3 can
+    // write schema state even during search startup, so every affected command
+    // uses one lease keyed by the canonical physical index identity.
+    const key = await this.resolveQmdStoreLeaseKey();
     return await this.withLease(
       {
         namespace: "qmd",
-        key: "write",
-        database: { scope: "agent", agentId: this.agentId },
+        key,
+        database: { scope: "shared" },
         ...resolveQmdStoreWriteLeaseOptions(
           this.qmd.update.updateTimeoutMs,
           this.qmd.update.embedTimeoutMs,
@@ -380,7 +382,7 @@ export abstract class QmdManagerSync extends QmdManagerBase {
         // SAFETY: The sole caller discards T; closure short-circuits queued work before any result is observed.
         return undefined as T;
       }
-      // The in-process queue is keyed per store; the per-agent write lease also
+      // The in-process queue is keyed per store; the canonical store lease also
       // serializes separate processes and embed writes targeting this index.
       return await this.withQmdStoreWriteLease(task);
     } finally {

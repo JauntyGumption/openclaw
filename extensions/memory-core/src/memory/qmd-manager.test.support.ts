@@ -235,7 +235,7 @@ function firstEmbedLeaseCall(): LeaseCall {
 
 function writeLeaseCalls(): LeaseCall[] {
   return withLeaseMock.mock.calls.filter(
-    (entry) => entry[0].database.scope === "agent" && entry[0].key === "write",
+    (entry) => entry[0].database.scope === "shared" && entry[0].key.startsWith("store:"),
     // SAFETY: withLeaseMock stores its recorded invocations in the PluginStateLeaseRunner parameter tuple shape, so filtered entries can be treated as LeaseCall tuples.
   ) as LeaseCall[];
 }

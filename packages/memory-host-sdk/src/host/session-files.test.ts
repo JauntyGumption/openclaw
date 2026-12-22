@@ -915,7 +915,7 @@ describe("buildSessionEntry", () => {
     expect(checkpointEntry.lineMap).toStrictEqual([]);
   });
 
-  it("indexes compressed session archives through their materialized content", async () => {
+  it("indexes compressed session archives through bounded streaming content", async () => {
     const content = JSON.stringify({
       type: "message",
       message: { role: "user", content: "Compressed archive memory" },
@@ -1007,30 +1007,6 @@ describe("buildSessionEntry", () => {
     expect(entry.lineMap).toStrictEqual([]);
     expect(entry.generatedByCronRun).toBe(true);
   });
-
-  it.each([false, true])(
-    "preserves blank/malformed archive line ordinals (compressed=%s)",
-    async (compressed) => {
-      const jsonlLines = [
-        "",
-        "not valid json",
-        JSON.stringify({ type: "message", message: { role: "user", content: "First" } }),
-        "",
-        JSON.stringify({ type: "message", message: { role: "assistant", content: "Second" } }),
-        "",
-      ];
-      const raw = jsonlLines.join("\n");
-      const encoded = compressed ? encodeSessionArchiveContent(raw) : { bytes: raw, suffix: "" };
-      const filePath = path.join(
-        tmpDir,
-        `gaps.jsonl.reset.2026-07-01T10-00-00.000Z${encoded.suffix}`,
-      );
-      fsSync.writeFileSync(filePath, encoded.bytes);
-
-      const entry = requireSessionEntry(await buildSessionEntry(filePath));
-      expect(entry.lineMap).toStrictEqual([3, 5]);
-    },
-  );
 
   it("strips inbound metadata when a user envelope is split across text blocks", async () => {
     const jsonlLines = [

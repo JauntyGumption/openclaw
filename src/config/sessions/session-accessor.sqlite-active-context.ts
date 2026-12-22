@@ -31,6 +31,7 @@ export type SessionTranscriptBoundedActiveContext = {
   serializedBytes: number;
   totalEvents: number;
   truncated: boolean;
+  semanticContextComplete: boolean;
 };
 
 function readBoundedRetentionRanges(
@@ -87,6 +88,93 @@ function readBoundedRetentionRanges(
     });
   }
   return ranges;
+}
+
+function boundarySemanticContextFitsLimits(
+  projection: CurrentTranscriptProjection,
+  boundary:
+    | {
+        active_position: number;
+        event_type: string | null;
+        first_kept_entry_id: string | null;
+      }
+    | undefined,
+  beforeRawSeq: number | undefined,
+  headerBytes: number,
+  maxBytes: number,
+  maxEvents: number,
+): boolean {
+  if (!boundary || (boundary.event_type !== "compaction" && boundary.event_type !== "reset")) {
+    return false;
+  }
+
+  const db = getActiveTranscriptKysely(projection.database);
+
+  let semanticStartPosition: number;
+  if (boundary.event_type === "reset") {
+    // A clear reset replaces the entire earlier model context. Retained-tail
+    // resets need non-contiguous pairing semantics and remain fail-closed here.
+    if (boundary.first_kept_entry_id !== null) {
+      return false;
+    }
+    semanticStartPosition = boundary.active_position;
+  } else {
+    if (typeof boundary.first_kept_entry_id !== "string") {
+      return false;
+    }
+    // Use the earliest matching active identity. Imported duplicates therefore
+    // make the proof more conservative rather than allowing omitted context.
+    const firstKept = executeSqliteQueryTakeFirstSync(
+      projection.database.db,
+      db
+        .selectFrom("transcript_event_identities as identity")
+        .innerJoin("session_transcript_active_events as active", (join) =>
+          join
+            .onRef("active.session_id", "=", "identity.session_id")
+            .onRef("active.event_seq", "=", "identity.seq"),
+        )
+        .select(["active.active_position", "identity.seq"])
+        .where("identity.session_id", "=", projection.resolved.sessionId)
+        .where("identity.event_id", "=", boundary.first_kept_entry_id)
+        .$if(beforeRawSeq !== undefined, (query) => query.where("identity.seq", "<", beforeRawSeq!))
+        .orderBy("active.active_position", "asc")
+        .limit(1),
+    );
+
+    if (!firstKept || firstKept.active_position > boundary.active_position) {
+      return false;
+    }
+    semanticStartPosition = firstKept.active_position;
+  }
+
+  // A compaction summary replaces everything before firstKeptEntryId; a clear
+  // reset replaces everything before the boundary itself. Prove that the full
+  // semantic suffix fits the same limits used by bounded hydration.
+  const stats = executeSqliteQueryTakeFirstSync(
+    projection.database.db,
+    db
+      .selectFrom("session_transcript_active_events as active")
+      .innerJoin("transcript_events as event", (join) =>
+        join
+          .onRef("event.session_id", "=", "active.session_id")
+          .onRef("event.seq", "=", "active.event_seq"),
+      )
+      .select((eb) => [
+        eb.fn.count<number>("active.event_seq").as("event_count"),
+        sql<number>`COALESCE(SUM(OCTET_LENGTH(event.event_json) + 1), 0)`.as("size_bytes"),
+      ])
+      .where("active.session_id", "=", projection.resolved.sessionId)
+      .where("active.context_eligible", "=", 1)
+      .where("active.active_position", ">=", semanticStartPosition)
+      .$if(beforeRawSeq !== undefined, (query) =>
+        query.where("active.event_seq", "<", beforeRawSeq!),
+      ),
+  );
+
+  const eventCount = Number(stats?.event_count ?? 0);
+  const sizeBytes = Number(stats?.size_bytes ?? 0);
+
+  return eventCount <= maxEvents && headerBytes + sizeBytes <= maxBytes;
 }
 
 /** Reads one byte-bounded active branch without materializing abandoned transcript history. */
@@ -190,7 +278,9 @@ export function readSessionTranscriptBoundedActiveContextCore(
                 .onRef("active.event_seq", "=", "identity.seq"),
             )
             .select((eb) => [
+              "active.active_position",
               "identity.seq",
+              "identity.event_type",
               eb.fn.count<number>("identity.seq").over().as("boundary_count"),
             ])
             .where("identity.session_id", "=", projection.resolved.sessionId)
@@ -208,8 +298,14 @@ export function readSessionTranscriptBoundedActiveContextCore(
             .onRef("event.seq", "=", "boundary.seq"),
         )
         .select([
+          "boundary.active_position",
           "boundary.seq",
+          "boundary.event_type",
           "boundary.boundary_count",
+          /* kysely-allow-raw: read only the compaction retention anchor, never its full ancestry. */
+          sql<string | null>`json_extract(event.event_json, '$.firstKeptEntryId')`.as(
+            "first_kept_entry_id",
+          ),
           /* kysely-allow-raw: count boundaries without carrying payloads through the window query. */
           sql<number>`OCTET_LENGTH(event.event_json) + 1`.as("serialized_bytes"),
         ]),
@@ -267,6 +363,18 @@ export function readSessionTranscriptBoundedActiveContextCore(
     // Retention moves forward from a cut; append ancestry moves backward. Keep both
     // outside the byte-counted events so excluded payloads cannot change either boundary.
     const firstKeptRanges = readBoundedRetentionRanges(projection, rows, header ? 1 : 0);
+    const truncated = boundaryOmitted || metadata.length > selectedSequences.length;
+    const semanticContextComplete =
+      !truncated ||
+      boundarySemanticContextFitsLimits(
+        projection,
+        boundary,
+        fence?.beforeRawSeq,
+        headerBytes,
+        maxBytes,
+        maxEvents,
+      );
+
     return {
       activeLeafEntryId,
       opaqueParents,
@@ -275,7 +383,8 @@ export function readSessionTranscriptBoundedActiveContextCore(
       events,
       serializedBytes,
       totalEvents: projection.state.activeEventCount,
-      truncated: boundaryOmitted || metadata.length > selectedSequences.length,
+      truncated,
+      semanticContextComplete,
     };
   });
 }

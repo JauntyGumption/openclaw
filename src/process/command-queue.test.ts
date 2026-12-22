@@ -1101,4 +1101,45 @@ describe("command queue", () => {
       commandQueueA.resetAllLanes();
     }
   });
+
+  it("shares active lane task context across distinct module instances", async () => {
+    const commandQueueA = await importFreshModule<typeof import("./command-queue.js")>(
+      import.meta.url,
+      "./command-queue.js?scope=active-context-a",
+    );
+    const commandQueueB = await importFreshModule<typeof import("./command-queue.js")>(
+      import.meta.url,
+      "./command-queue.js?scope=active-context-b",
+    );
+    const lane = `shared-active-context-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const waitStarted = createDeferred();
+    const finishWait = createDeferred();
+    const calls: string[] = [];
+
+    commandQueueA.resetAllLanes();
+
+    try {
+      const deferredTask = commandQueueA.enqueueCommandInLane(lane, async () => {
+        calls.push("deferred-before");
+        await commandQueueB.withCurrentCommandLaneCapacityYielded(async () => {
+          waitStarted.resolve();
+          await finishWait.promise;
+        });
+        calls.push("deferred-after");
+      });
+
+      await waitStarted.promise;
+      await commandQueueB.enqueueCommandInLane(lane, async () => {
+        calls.push("foreground");
+      });
+      expect(calls).toEqual(["deferred-before", "foreground"]);
+
+      finishWait.resolve();
+      await deferredTask;
+      expect(calls).toEqual(["deferred-before", "foreground", "deferred-after"]);
+    } finally {
+      finishWait.resolve();
+      commandQueueA.resetAllLanes();
+    }
+  });
 });

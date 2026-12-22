@@ -50,11 +50,14 @@ export const agentSessionSetContextReplacementHook: unique symbol = Symbol.for(
 
 export abstract class AgentSessionCompaction extends AgentSessionInspection {
   private onContextReplaced?: (tokensAfter: number) => void;
+  private assertContextReplacementActive?: () => void;
 
   [agentSessionSetContextReplacementHook](
     callback: ((tokensAfter: number) => void) | undefined,
+    assertActive?: () => void,
   ): void {
     this.onContextReplaced = callback;
+    this.assertContextReplacementActive = assertActive;
   }
 
   // =========================================================================
@@ -317,6 +320,7 @@ export abstract class AgentSessionCompaction extends AgentSessionInspection {
     this.agent.state.messages = sanitizeCompactionReplayMessages(sessionContext.messages);
     // Commit accounting and invalidation must precede awaited extension work;
     // cancellation there can prevent the public completed event from reaching its owner.
+    this.assertContextReplacementActive?.();
     this.onContextReplaced?.(estimateContextTokens(this.agent.state.messages).tokens);
 
     const savedCompactionEntry = this.sessionManager.getEntry(compactionEntryId);

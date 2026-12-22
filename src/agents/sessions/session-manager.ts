@@ -10,7 +10,10 @@ import {
   loadTranscriptEventsSync,
   type SessionTranscriptRuntimeTarget,
 } from "../../config/sessions/session-accessor.js";
-import { readSessionTranscriptBoundedActiveContextCore } from "../../config/sessions/session-accessor.sqlite-active-context.js";
+import {
+  readSessionTranscriptBoundedActiveContextCore,
+  type SessionTranscriptBoundedActiveContext,
+} from "../../config/sessions/session-accessor.sqlite-active-context.js";
 import {
   readSessionTranscriptContextMessages,
   readSessionTranscriptModelContext,
@@ -130,12 +133,15 @@ export class SessionManager extends SessionManagerBranching {
   /** Opens only the selected model-context tail while preserving the complete durable transcript. */
   static openBounded(
     target: SessionTranscriptRuntimeTarget,
-    options: SessionManagerBoundedContextLimits & { cwd?: string; onTruncated?: () => void },
+    options: SessionManagerBoundedContextLimits & {
+      cwd?: string;
+      onTruncated?: (context: SessionTranscriptBoundedActiveContext) => void;
+    },
   ): SessionManager {
     const { cwd, onTruncated, ...limits } = options;
     const context = readSessionTranscriptBoundedActiveContextCore(target, limits);
     if (context.truncated) {
-      onTruncated?.();
+      onTruncated?.(context);
     }
     // SAFETY: The accessor returns the same persisted transcript event union consumed by open().
     const entries = context.events as FileEntry[];

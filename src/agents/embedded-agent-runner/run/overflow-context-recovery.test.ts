@@ -88,6 +88,7 @@ describe("recoverEmbeddedRunOverflow transcript ownership", () => {
           ...runtime,
           runParams,
           state,
+          withGlobalCapacityYielded: async <T>(wait: () => Promise<T>): Promise<T> => await wait(),
           usageAccumulator: createUsageAccumulator(),
           prepareRecoverySession: () => {
             throw new Error("unexpected transcript rewrite");

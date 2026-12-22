@@ -79,7 +79,7 @@ describe("QmdMemoryManager runtime cache and command behavior", () => {
           signal: options.signal ?? new AbortController().signal,
           assertOwned: vi.fn(),
         };
-        if (options.database.scope !== "agent" || options.key !== "write") {
+        if (options.database.scope !== "shared" || !options.key.startsWith("store:")) {
           return (await run(context)) as T;
         }
         const execute = async () => {

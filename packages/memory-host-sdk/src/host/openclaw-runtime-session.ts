@@ -1,7 +1,10 @@
 // Session/runtime facade for memory transcript helpers.
 import path from "node:path";
 import { isValidAgentId, normalizeAgentId } from "@openclaw/normalization-core/agent-id";
-import { readTranscriptStatsSync as readAccessorTranscriptStatsSync } from "../../../../src/config/sessions/session-accessor.js";
+import {
+  readTranscriptStatsReadOnlySync as readAccessorTranscriptStatsReadOnlySync,
+  readTranscriptStatsSync as readAccessorTranscriptStatsSync,
+} from "../../../../src/config/sessions/session-accessor.js";
 
 export { resolveSessionAgentId } from "../../../../src/agents/agent-scope.js";
 export { stripInternalRuntimeContext } from "../../../../src/agents/internal-runtime-context.js";
@@ -45,6 +48,17 @@ export { hasInterSessionUserProvenance } from "../../../../src/sessions/input-pr
 export { isCronRunSessionKey } from "../../../../src/sessions/session-key-utils.js";
 export { onSessionTranscriptUpdate } from "../../../../src/sessions/transcript-events.js";
 export { readSessionTranscriptRawDelta } from "../../../../src/plugin-sdk/session-transcript-runtime.js";
+
+/** Reads transcript metadata without joining the writable database lifecycle. */
+export function readTranscriptStatsReadOnlySync(params: {
+  agentId?: string;
+  env?: NodeJS.ProcessEnv;
+  sessionId: string;
+  sessionKey?: string;
+  storePath?: string;
+}) {
+  return readAccessorTranscriptStatsReadOnlySync(params);
+}
 
 /** Returns an opaque revision that changes for every canonical transcript mutation. */
 export function readTranscriptContentRevisionSync(params: {
