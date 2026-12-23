@@ -36,6 +36,7 @@ import {
 import { createAgentSessionForEmbeddedRunner } from "../../sessions/sdk.js";
 import { wrapToolDefinition } from "../../sessions/tools/tool-definition-wrapper.js";
 import { resolveToolSearchCatalogTool } from "../../tool-search.js";
+import { resolveAttemptSessionContextLimits } from "../compaction-session-context-limits.js";
 import { runContextEngineMaintenance } from "../context-engine-maintenance.js";
 import { buildEmbeddedExtensionFactories } from "../extensions.js";
 import { log } from "../logger.js";
@@ -581,17 +582,18 @@ export async function prepareEmbeddedAttemptSessionManager(input: {
   const sessionManager = guardSessionManager(
     attempt.sessionManager ??
       (attempt.sessionTarget
-        ? SessionManager.open(
-            attempt.sessionTarget as SessionTranscriptRuntimeTarget,
-            input.effectiveCwd,
-            {
-              maxBytes: Math.min(
-                64 * 1024 * 1024,
-                Math.max(1024, (attempt.contextTokenBudget ?? 128_000) * 8),
-              ),
-              maxEvents: 10_000,
+        ? SessionManager.openBounded(attempt.sessionTarget as SessionTranscriptRuntimeTarget, {
+            cwd: input.effectiveCwd,
+            ...resolveAttemptSessionContextLimits(
+              attempt.contextTokenBudget,
+              attempt.operation === "settled-tool-finalization",
+            ),
+            onTruncated: (context) => {
+              if (!context.semanticContextComplete && context.boundaryCount > 0) {
+                log.warn("Retained session context incomplete at the bounded history limit");
+              }
             },
-          )
+          })
         : SessionManager.inMemory(input.effectiveCwd)),
     {
       agentId: input.sessionAgentId,

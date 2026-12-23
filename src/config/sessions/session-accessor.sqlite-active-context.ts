@@ -90,7 +90,7 @@ function readBoundedRetentionRanges(
   return ranges;
 }
 
-function boundarySemanticContextFitsLimits(
+function resolveBoundedSemanticStart(
   projection: CurrentTranscriptProjection,
   boundary:
     | {
@@ -100,12 +100,9 @@ function boundarySemanticContextFitsLimits(
       }
     | undefined,
   beforeRawSeq: number | undefined,
-  headerBytes: number,
-  maxBytes: number,
-  maxEvents: number,
-): boolean {
+): number | undefined {
   if (!boundary || (boundary.event_type !== "compaction" && boundary.event_type !== "reset")) {
-    return false;
+    return undefined;
   }
 
   const db = getActiveTranscriptKysely(projection.database);
@@ -115,12 +112,12 @@ function boundarySemanticContextFitsLimits(
     // A clear reset replaces the entire earlier model context. Retained-tail
     // resets need non-contiguous pairing semantics and remain fail-closed here.
     if (boundary.first_kept_entry_id !== null) {
-      return false;
+      return undefined;
     }
     semanticStartPosition = boundary.active_position;
   } else {
     if (typeof boundary.first_kept_entry_id !== "string") {
-      return false;
+      return undefined;
     }
     // Use the earliest matching active identity. Imported duplicates therefore
     // make the proof more conservative rather than allowing omitted context.
@@ -142,45 +139,17 @@ function boundarySemanticContextFitsLimits(
     );
 
     if (!firstKept || firstKept.active_position > boundary.active_position) {
-      return false;
+      return undefined;
     }
     semanticStartPosition = firstKept.active_position;
   }
-
-  // A compaction summary replaces everything before firstKeptEntryId; a clear
-  // reset replaces everything before the boundary itself. Prove that the full
-  // semantic suffix fits the same limits used by bounded hydration.
-  const stats = executeSqliteQueryTakeFirstSync(
-    projection.database.db,
-    db
-      .selectFrom("session_transcript_active_events as active")
-      .innerJoin("transcript_events as event", (join) =>
-        join
-          .onRef("event.session_id", "=", "active.session_id")
-          .onRef("event.seq", "=", "active.event_seq"),
-      )
-      .select((eb) => [
-        eb.fn.count<number>("active.event_seq").as("event_count"),
-        sql<number>`COALESCE(SUM(OCTET_LENGTH(event.event_json) + 1), 0)`.as("size_bytes"),
-      ])
-      .where("active.session_id", "=", projection.resolved.sessionId)
-      .where("active.context_eligible", "=", 1)
-      .where("active.active_position", ">=", semanticStartPosition)
-      .$if(beforeRawSeq !== undefined, (query) =>
-        query.where("active.event_seq", "<", beforeRawSeq!),
-      ),
-  );
-
-  const eventCount = Number(stats?.event_count ?? 0);
-  const sizeBytes = Number(stats?.size_bytes ?? 0);
-
-  return eventCount <= maxEvents && headerBytes + sizeBytes <= maxBytes;
+  return semanticStartPosition;
 }
 
 /** Reads one byte-bounded active branch without materializing abandoned transcript history. */
 export function readSessionTranscriptBoundedActiveContextCore(
   scope: SessionTranscriptReadScope,
-  options: { maxBytes: number; maxEvents: number },
+  options: { maxBytes: number; maxEvents: number; targetBytes?: number },
 ): SessionTranscriptBoundedActiveContext {
   const maxBytes = normalizeVisibleMessageLimit(
     options.maxBytes,
@@ -229,7 +198,13 @@ export function readSessionTranscriptBoundedActiveContextCore(
             .where("seq", "=", header.seq),
         )!.serialized_bytes
       : 0;
-    if (headerBytes > maxBytes) {
+    const targetBytes = normalizeVisibleMessageLimit(
+      options.targetBytes,
+      maxBytes,
+      maxBytes,
+      "targetBytes",
+    );
+    if (headerBytes > targetBytes) {
       throw new RangeError("Session transcript header exceeds the active-context byte limit");
     }
     const metadata = executeSqliteQuerySync(
@@ -243,6 +218,7 @@ export function readSessionTranscriptBoundedActiveContextCore(
         )
         .select([
           "active.event_seq",
+          "active.active_position",
           /* kysely-allow-raw: active-context byte caps exclude rows before fetching or parsing. */
           sql<number>`OCTET_LENGTH(event.event_json) + 1`.as("serialized_bytes"),
         ])
@@ -259,7 +235,7 @@ export function readSessionTranscriptBoundedActiveContextCore(
     for (const row of metadata) {
       if (
         selectedSequences.length >= maxEvents ||
-        serializedBytes + row.serialized_bytes > maxBytes
+        serializedBytes + row.serialized_bytes > targetBytes
       ) {
         break;
       }
@@ -310,11 +286,37 @@ export function readSessionTranscriptBoundedActiveContextCore(
           sql<number>`OCTET_LENGTH(event.event_json) + 1`.as("serialized_bytes"),
         ]),
     );
+    // The extra metadata row proves whether the retained range crosses the event guard.
+    // Grow only for a complete active range. Never displace a newer event to fit a summary.
+    let retainedComplete = false;
+    if (selectedSequences.length < metadata.length && boundary) {
+      const start = resolveBoundedSemanticStart(projection, boundary, fence?.beforeRawSeq);
+      if (start !== undefined) {
+        let count = 0;
+        let bytes = headerBytes;
+        for (const row of metadata) {
+          if (row.active_position < start) {
+            break;
+          }
+          count++;
+          bytes += row.serialized_bytes;
+        }
+        if (count <= maxEvents && bytes <= maxBytes) {
+          retainedComplete = true;
+          if (count > selectedSequences.length) {
+            for (const row of metadata.slice(selectedSequences.length, count)) {
+              selectedSequences.push(row.event_seq);
+            }
+            serializedBytes = bytes;
+          }
+        }
+      }
+    }
     const contextSequences = selectedSequences.toSorted((left, right) => left - right);
     let injectedBoundarySeq: number | undefined;
     let boundaryOmitted = false;
     if (boundary && !selectedSequences.includes(boundary.seq)) {
-      if (serializedBytes + boundary.serialized_bytes <= maxBytes) {
+      if (serializedBytes + boundary.serialized_bytes <= targetBytes) {
         injectedBoundarySeq = boundary.seq;
         contextSequences.unshift(boundary.seq);
         serializedBytes += boundary.serialized_bytes;
@@ -364,17 +366,7 @@ export function readSessionTranscriptBoundedActiveContextCore(
     // outside the byte-counted events so excluded payloads cannot change either boundary.
     const firstKeptRanges = readBoundedRetentionRanges(projection, rows, header ? 1 : 0);
     const truncated = boundaryOmitted || metadata.length > selectedSequences.length;
-    const semanticContextComplete =
-      !truncated ||
-      boundarySemanticContextFitsLimits(
-        projection,
-        boundary,
-        fence?.beforeRawSeq,
-        headerBytes,
-        maxBytes,
-        maxEvents,
-      );
-
+    const semanticContextComplete = !boundaryOmitted && (!truncated || retainedComplete);
     return {
       activeLeafEntryId,
       opaqueParents,

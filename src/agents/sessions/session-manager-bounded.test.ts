@@ -229,6 +229,70 @@ it("bounds runtime hydration while preserving older durable transcript rows on r
   );
 });
 
+it("grows only through the complete retained range when stored bytes crowd out a summary", async () => {
+  const dir = tempDirs.make("openclaw-bounded-retained-range-");
+  const scope = {
+    agentId: "main",
+    sessionId: "adaptive",
+    sessionKey: "agent:main:adaptive",
+    storePath: path.join(dir, "openclaw-agent.sqlite"),
+  };
+  await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+  const manager = SessionManager.open(scope, dir);
+  const prior = manager.appendMessage({
+    role: "user",
+    content: "already summarized",
+    timestamp: 1,
+  });
+  const kept = manager.appendMessage({ role: "user", content: "first kept", timestamp: 2 });
+  manager.appendCompaction("s".repeat(1600), kept, 100);
+  manager.appendMessage({ role: "user", content: "tail".repeat(300), timestamp: 3 });
+  const soft = { maxBytes: 2100, maxEvents: 8 };
+  const baseline = readSessionTranscriptBoundedActiveContextCore(scope, soft);
+  expect(baseline.semanticContextComplete).toBe(false);
+  expect(baseline.events).not.toContainEqual(expect.objectContaining({ type: "compaction" }));
+  const limits = { ...soft, maxBytes: 8192, targetBytes: soft.maxBytes };
+  const selected = readSessionTranscriptBoundedActiveContextCore(scope, limits);
+  expect(selected.semanticContextComplete).toBe(true);
+  expect(selected.serializedBytes).toBeGreaterThan(soft.maxBytes);
+  expect(selected.serializedBytes).toBeLessThanOrEqual(limits.maxBytes);
+  expect(selected.events).not.toContainEqual(expect.objectContaining({ id: prior }));
+  expect(SessionManager.open(scope, dir, limits).buildSessionContext()).toEqual(
+    manager.buildSessionContext(),
+  );
+  const exact = { ...limits, maxBytes: selected.serializedBytes };
+  expect(readSessionTranscriptBoundedActiveContextCore(scope, exact).events).toEqual(
+    selected.events,
+  );
+  for (const small of [
+    { ...exact, maxBytes: exact.maxBytes - 1 },
+    { ...exact, maxEvents: 2 },
+  ]) {
+    const bounded = readSessionTranscriptBoundedActiveContextCore(scope, small);
+    expect(bounded.semanticContextComplete).toBe(false);
+    expect(bounded.serializedBytes).toBeLessThanOrEqual(small.maxBytes);
+    expect(bounded.events.at(-1)).toEqual(baseline.events.at(-1));
+  }
+});
+
+it("keeps the small target on uncompact sessions even with spare headroom", async () => {
+  const dir = tempDirs.make("openclaw-bounded-no-cut-");
+  const scope = {
+    agentId: "main",
+    sessionId: "no-cut",
+    sessionKey: "agent:main:no-cut",
+    storePath: path.join(dir, "openclaw-agent.sqlite"),
+  };
+  await upsertSessionEntryCore(scope, { sessionId: scope.sessionId, updatedAt: 1 });
+  const manager = SessionManager.open(scope, dir);
+  manager.appendMessage({ role: "user", content: "earlier".repeat(500), timestamp: 1 });
+  manager.appendMessage({ role: "user", content: "recent", timestamp: 2 });
+  const options = { maxEvents: 8, maxBytes: 8192, targetBytes: 2048 };
+  const bounded = readSessionTranscriptBoundedActiveContextCore(scope, options);
+  expect(bounded.serializedBytes).toBeLessThanOrEqual(options.targetBytes);
+  expect(bounded.semanticContextComplete).toBe(false);
+});
+
 it("accepts raw truncation when the complete post-compaction semantic window fits", async () => {
   const dir = tempDirs.make("openclaw-bounded-semantic-complete-");
   const scope = {

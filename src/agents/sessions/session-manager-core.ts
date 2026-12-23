@@ -27,7 +27,12 @@ import type {
 } from "./session-manager-types.js";
 
 export type SessionManagerPersistenceTarget = SessionTranscriptRuntimeTarget;
-export type SessionManagerBoundedContextLimits = { maxBytes: number; maxEvents: number };
+export type SessionManagerBoundedContextLimits = {
+  maxBytes: number;
+  maxEvents: number;
+  /** Normal read budget. Only a verified retained window may use the remaining bytes. */
+  targetBytes?: number;
+};
 export type SessionManagerBoundedContext = Pick<
   SessionTranscriptBoundedActiveContext,
   "activeLeafEntryId" | "opaqueParents" | "firstKeptRanges" | "boundaryCount"
