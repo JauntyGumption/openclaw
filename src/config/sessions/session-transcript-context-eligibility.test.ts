@@ -183,6 +183,43 @@ it("reclassifies exact rewrites in both directions and deletes eligibility with 
   });
 });
 
+it("refreshes search and context when steering metadata accompanies a real edit", async () => {
+  await withOpenClawTestState({ label: "steer-plus-edit" }, async (state) => {
+    const scope = {
+      agentId: "main",
+      env: state.env,
+      sessionId,
+      sessionKey: "agent:main:eligibility",
+    };
+    await replaceTranscriptEvents(scope, [...entries]);
+    const { db } = openOpenClawAgentDatabase(scope);
+    const original = entries[1];
+    runOpenClawAgentWriteTransaction((database) => {
+      rewriteSqliteTranscriptEventRowsInTransaction(database, scope, [
+        {
+          seq: 1,
+          expectedEventJson: JSON.stringify(original),
+          event: {
+            ...original,
+            message: {
+              ...original.message,
+              content: "revised",
+              excludeFromContext: true,
+              __openclaw: { steerTargetRunId: "active" },
+            },
+          },
+        },
+      ]);
+    }, scope);
+    expect(projectionRows(db)[1]?.context_eligible).toBe(0);
+    expect(
+      db
+        .prepare("SELECT text FROM session_transcript_fts WHERE session_id = ? AND message_id = ?")
+        .all(sessionId, original.id),
+    ).toEqual([{ text: "revised" }]);
+  });
+});
+
 it("rejects a prepared projection after a same-sequence rewrite before its claim", async () => {
   await withOpenClawTestState({ label: "transcript-eligibility-stale" }, async (state) => {
     const scope = {

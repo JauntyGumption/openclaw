@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import type { AgentMessage } from "../../agents/runtime/index.js";
 import { getCodeModeSourceAppend } from "../../agents/transcript-code-mode-source.js";
@@ -41,6 +42,7 @@ import {
   deleteSessionTranscriptIndexInTransaction,
   markSessionTranscriptIndexDirtyInTransaction,
   reconcileSessionTranscriptIndexInTransaction,
+  sessionTranscriptIndexNeedsReconcile,
   shouldRebuildSessionTranscriptIndexSynchronously,
 } from "./session-transcript-index.js";
 import { startSessionTranscriptIndexReconcile } from "./session-transcript-reconcile.js";
@@ -424,6 +426,34 @@ function recordTranscriptReplacementMutation(
   });
 }
 
+// A confirmed steer changes neither active-path membership nor searchable text. Prove
+// that this is the only change against the actual bytes used by the guarded UPDATE.
+function isSteerConfirmationOnly(beforeJson: string, afterJson: string): boolean {
+  const after: unknown = JSON.parse(afterJson);
+  if (!isRecord(after) || !isRecord(after.message) || !isRecord(after.message["__openclaw"])) {
+    return false;
+  }
+  const target = after.message["__openclaw"].steerTargetRunId;
+  if (typeof target !== "string" || !target.trim()) {
+    return false;
+  }
+  const before: unknown = JSON.parse(beforeJson);
+  if (
+    !isRecord(before) ||
+    before.type !== "message" ||
+    !isRecord(before.message) ||
+    before.message.role !== "user"
+  ) {
+    return false;
+  }
+  const metadata = before.message["__openclaw"];
+  if (metadata !== undefined && !isRecord(metadata)) {
+    return false;
+  }
+  before.message["__openclaw"] = { ...metadata, steerTargetRunId: target };
+  return isDeepStrictEqual(before, after);
+}
+
 /** Rewrite existing transcript rows exactly, without append-time deduplication. */
 export function rewriteSqliteTranscriptEventRowsInTransaction(
   database: OpenClawAgentDatabase,
@@ -437,18 +467,24 @@ export function rewriteSqliteTranscriptEventRowsInTransaction(
   if (rows.length === 0) {
     return;
   }
-  const rebuildSynchronously = shouldRebuildSessionTranscriptIndexSynchronously(
-    database.db,
-    resolved.sessionId,
-  );
+  const single = rows.length === 1 ? rows[0] : undefined;
+  const singleJson = single && JSON.stringify(canonicalizeTranscriptEventMedia(single.event));
+  const keepProjection =
+    single !== undefined &&
+    singleJson !== undefined &&
+    isSteerConfirmationOnly(single.expectedEventJson, singleJson) &&
+    !sessionTranscriptIndexNeedsReconcile(database.db, resolved.sessionId);
+  const rebuildSynchronously =
+    !keepProjection &&
+    shouldRebuildSessionTranscriptIndexSynchronously(database.db, resolved.sessionId);
   const db = getSessionKysely(database.db);
   for (const row of rows) {
-    const persistedEvent = canonicalizeTranscriptEventMedia(row.event);
+    const eventJson = singleJson ?? JSON.stringify(canonicalizeTranscriptEventMedia(row.event));
     const result = executeSqliteQuerySync(
       database.db,
       db
         .updateTable("transcript_events")
-        .set({ event_json: JSON.stringify(persistedEvent) })
+        .set({ event_json: eventJson })
         .where("session_id", "=", resolved.sessionId)
         .where("seq", "=", row.seq)
         .where("event_json", "=", row.expectedEventJson),
@@ -461,6 +497,9 @@ export function rewriteSqliteTranscriptEventRowsInTransaction(
   }
   rotateTranscriptGenerationInTransaction(database, resolved.sessionId);
   touchTranscriptMutationInTransaction(database, resolved.sessionId);
+  if (keepProjection) {
+    return;
+  }
   if (rebuildSynchronously) {
     deleteSessionTranscriptIndexInTransaction(database.db, resolved.sessionId);
     reconcileSessionTranscriptIndexInTransaction(database.db, resolved.sessionId);

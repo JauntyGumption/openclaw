@@ -11,7 +11,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { runAgentHarnessBeforeMessageWriteHook } from "../agents/harness/hook-helpers.js";
 import { formatSqliteSessionFileMarker } from "../config/sessions/legacy-sqlite-marker.js";
-import { loadTranscriptEvents } from "../config/sessions/session-accessor.js";
+import {
+  appendTranscriptMessage,
+  loadTranscriptEvents,
+  readRecentSessionTranscriptActiveEvents,
+  waitForSessionTranscriptProjection,
+} from "../config/sessions/session-accessor.js";
 import { createUserTurnTranscriptRecorder } from "./user-turn-transcript.js";
 import { buildChannelUserTurnSender } from "./user-turn-transcript.metadata.js";
 import { persistUserTurnTranscript } from "./user-turn-transcript.test-support.js";
@@ -67,6 +72,47 @@ describe("persistUserTurnTranscript", () => {
           typeof message === "object" && message !== null,
       );
   }
+
+  it("keeps long history readable when a question answer is confirmed as a steer", async () => {
+    const dir = tempDirs.make("openclaw-question-steer-");
+    const target = createSqliteTranscriptTarget({ dir });
+    // A non-searchable prefix pushes the session past the synchronous rebuild limit.
+    await appendTranscriptMessage(target, {
+      message: { role: "toolResult", toolName: "read", content: "x".repeat(4 * 1024 * 1024) },
+    });
+    await appendTranscriptMessage(target, {
+      message: { role: "assistant", content: [{ type: "toolCall", name: "ask_user", id: "q" }] },
+    });
+    const input = { text: "please answer first", idempotencyKey: "answer:user" };
+    const recorder = createUserTurnTranscriptRecorder({ input, target });
+    const persisted = await persistUserTurnTranscript({ ...target, input });
+    expect(persisted?.admission).toBeDefined();
+    recorder.markRuntimePersisted(persisted?.message, persisted?.admission);
+    try {
+      await recorder.confirmSteerTargetRunIdForPersistence?.("waiting-run");
+      expect(recorder.getAdmissionReceipt()?.generation).not.toBe(persisted?.admission.generation);
+      await appendTranscriptMessage(target, {
+        message: {
+          role: "toolResult",
+          toolName: "ask_user",
+          toolCallId: "q",
+          content: input.text,
+        },
+      });
+      expect(readRecentSessionTranscriptActiveEvents(target, 2)).toMatchObject([
+        {
+          message: {
+            role: "user",
+            content: input.text,
+            __openclaw: { steerTargetRunId: "waiting-run" },
+          },
+        },
+        { message: { role: "toolResult", toolCallId: "q", content: input.text } },
+      ]);
+    } finally {
+      await waitForSessionTranscriptProjection(target);
+    }
+  });
 
   it("appends a structured user turn through the shared transcript writer", async () => {
     const dir = tempDirs.make("openclaw-user-turn-append-");
