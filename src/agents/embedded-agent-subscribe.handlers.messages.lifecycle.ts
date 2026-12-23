@@ -89,6 +89,9 @@ export function preservePendingAssistantUsage(
     cacheRead,
     cacheWrite,
     ...(pendingUsage.cacheWrite1h !== undefined ? { cacheWrite1h: pendingUsage.cacheWrite1h } : {}),
+    ...(pendingUsage.cacheWrite12h !== undefined
+      ? { cacheWrite12h: pendingUsage.cacheWrite12h }
+      : {}),
     ...(pendingUsage.contextUsage ? { contextUsage: { ...pendingUsage.contextUsage } } : {}),
     totalTokens: pendingUsage.total ?? input + output + cacheRead + cacheWrite,
     ...(pendingUsage.reasoningTokens !== undefined

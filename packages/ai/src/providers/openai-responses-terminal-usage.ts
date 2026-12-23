@@ -18,6 +18,10 @@ export type ResponsesTerminalUsagePayload = {
   input_tokens_details?: {
     cached_tokens?: number | null;
     cache_write_tokens?: number | null;
+    cache_write_tokens_details?: {
+      ttl_30m_tokens?: number | null;
+      ttl_12h_tokens?: number | null;
+    } | null;
   } | null;
   output_tokens_details?: { reasoning_tokens?: number | null } | null;
 };
@@ -42,13 +46,31 @@ function readCount(value: number | null | undefined): number {
 export function mapResponsesTerminalUsage(
   usage: ResponsesTerminalUsagePayload | undefined | null,
 ):
-  | Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite" | "contextUsage" | "totalTokens">
+  | Pick<
+      Usage,
+      | "input"
+      | "output"
+      | "cacheRead"
+      | "cacheWrite"
+      | "cacheWrite12h"
+      | "contextUsage"
+      | "totalTokens"
+    >
   | undefined {
   if (!usage) {
     return undefined;
   }
   const cacheRead = readCount(usage.input_tokens_details?.cached_tokens);
   const cacheWrite = readCount(usage.input_tokens_details?.cache_write_tokens);
+  const details = usage.input_tokens_details?.cache_write_tokens_details;
+  const short = readReportedCount(details?.ttl_30m_tokens);
+  const extended = readReportedCount(details?.ttl_12h_tokens);
+  const splitValid =
+    short !== undefined &&
+    extended !== undefined &&
+    Number.isSafeInteger(short) &&
+    Number.isSafeInteger(extended) &&
+    short + extended === usage.input_tokens_details?.cache_write_tokens;
   const input = Math.max(0, readCount(usage.input_tokens) - cacheRead - cacheWrite);
   const output = readCount(usage.output_tokens);
   const bucketTotal = input + output + cacheRead + cacheWrite;
@@ -66,6 +88,7 @@ export function mapResponsesTerminalUsage(
     output,
     cacheRead,
     cacheWrite,
+    ...(splitValid && hasCoherentContext ? { cacheWrite12h: extended } : {}),
     contextUsage: hasCoherentContext
       ? {
           state: "available",

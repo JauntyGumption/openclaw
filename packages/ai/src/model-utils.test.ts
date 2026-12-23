@@ -23,6 +23,32 @@ function makeModel(
 }
 
 describe("calculateCost", () => {
+  it("prices only the extended write subset twice at the selected write rate", () => {
+    const rates = { input: 4, output: 8, cacheRead: 1, cacheWrite: 5 };
+    const model = makeModel(undefined, {
+      cost: {
+        ...rates,
+        tieredPricing: [
+          { ...rates, range: [0, 100] },
+          { ...rates, cacheWrite: 10, range: [100] },
+        ],
+      },
+    });
+    const usage = {
+      input: 20,
+      output: 3,
+      cacheRead: 30,
+      cacheWrite: 60,
+      cacheWrite12h: 40,
+      totalTokens: 113,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    for (let i = 0; i < 2; i++) {
+      const result = calculateCost(model, usage);
+      expect(result.cacheWrite).toBeCloseTo(0.001, 10);
+      expect(result.total).toBeCloseTo(0.001134, 10);
+    }
+  });
   it.each([
     { cacheWrite1h: undefined, expectedWrite: 0.00012 },
     { cacheWrite1h: -1, expectedWrite: 0.00012 },

@@ -10,6 +10,7 @@ export type UsageAccumulator = {
   cacheRead: number;
   cacheWrite: number;
   cacheWrite1h: number;
+  cacheWrite12h?: number;
   reasoningTokens: number;
   total: number;
   /** Undefined means unobserved; any missing call price makes the complete sum unavailable. */
@@ -58,6 +59,9 @@ export const mergeUsageIntoAccumulator = (
   target.cacheRead += usage.cacheRead ?? 0;
   target.cacheWrite += usage.cacheWrite ?? 0;
   target.cacheWrite1h += usage.cacheWrite1h ?? 0;
+  if (usage.cacheWrite12h !== undefined) {
+    target.cacheWrite12h = (target.cacheWrite12h ?? 0) + usage.cacheWrite12h;
+  }
   target.reasoningTokens += usage.reasoningTokens ?? 0;
   target.total += callTotal;
   target.cost =
@@ -108,6 +112,7 @@ export const toNormalizedUsage = (usage: UsageAccumulator): NormalizedUsage | un
     cacheRead: usage.cacheRead || undefined,
     cacheWrite: usage.cacheWrite || undefined,
     ...(usage.cacheWrite1h > 0 ? { cacheWrite1h: usage.cacheWrite1h } : {}),
+    ...(usage.cacheWrite12h !== undefined ? { cacheWrite12h: usage.cacheWrite12h } : {}),
     ...(usage.reasoningTokens > 0 ? { reasoningTokens: usage.reasoningTokens } : {}),
     total: usage.total || derivedTotal || undefined,
     ...(cost ? { cost: { ...cost } } : {}),

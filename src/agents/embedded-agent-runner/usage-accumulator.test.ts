@@ -54,6 +54,19 @@ function createAccumulatorWithUsage(...usages: UsageInput[]) {
 
 describe("usage-accumulator", () => {
   describe("mergeUsageIntoAccumulator", () => {
+    it("counts extended writes once across provider steps", () => {
+      const usage = {
+        input: 1,
+        cacheRead: 4,
+        cacheWrite: 7,
+        cacheWrite12h: 4,
+        output: 2,
+        total: 14,
+      };
+      const acc = createAccumulatorWithUsage(usage, usage);
+      expect(toNormalizedUsage(acc)).toMatchObject({ cacheWrite: 14, cacheWrite12h: 8, total: 28 });
+    });
+
     it("accumulates usage across multiple API calls", () => {
       const acc = createAccumulatorWithUsage(FIRST_USAGE, SECOND_USAGE, FINAL_USAGE);
 

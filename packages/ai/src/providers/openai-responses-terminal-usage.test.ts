@@ -7,6 +7,37 @@ import {
 } from "./openai-responses-terminal-usage.js";
 
 describe("mapResponsesTerminalUsage", () => {
+  it.each([
+    { short: 3, long: 4, expected: 4 },
+    { short: 7, long: 0, expected: 0 },
+    { short: 0, long: 7, expected: 7 },
+    { short: 0, long: 8, expected: undefined },
+    { short: -1, long: 8, expected: undefined },
+    { short: 0.5, long: 6.5, expected: undefined },
+    { short: undefined, long: 7, expected: undefined },
+  ])(
+    "preserves only complete write splits ($short short, $long extended)",
+    ({ short, long, expected }) => {
+      const details = {
+        cached_tokens: 4,
+        cache_write_tokens: 7,
+        cache_write_tokens_details: { ttl_30m_tokens: short, ttl_12h_tokens: long },
+      };
+      const result = mapResponsesTerminalUsage({
+        input_tokens: 12,
+        output_tokens: 2,
+        input_tokens_details: details,
+      });
+      expect(result).toMatchObject({
+        input: 1,
+        cacheRead: 4,
+        cacheWrite: 7,
+        output: 2,
+        totalTokens: 14,
+      });
+      expect(result?.cacheWrite12h).toBe(expected);
+    },
+  );
   it("returns undefined when the terminal event carries no usage", () => {
     expect(mapResponsesTerminalUsage(undefined)).toBeUndefined();
   });

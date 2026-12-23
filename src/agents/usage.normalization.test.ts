@@ -57,6 +57,25 @@ describe("normalizeUsage", () => {
     },
   );
 
+  it("retains reported 12h writes without counting them as extra prompt tokens", () => {
+    const usage = normalizeUsage({
+      input: 1,
+      cacheRead: 4,
+      cacheWrite: 7,
+      cacheWrite12h: 4,
+      output: 2,
+      totalTokens: 14,
+    });
+    expect(usage).toMatchObject({
+      input: 1,
+      cacheRead: 4,
+      cacheWrite: 7,
+      cacheWrite12h: 4,
+      total: 14,
+    });
+    expect(normalizeUsage(usage)).toEqual(usage);
+  });
+
   it.each([0, 0.25])("preserves recorded cost %s and 1h writes through normalization", (total) => {
     const raw = {
       input: 20,

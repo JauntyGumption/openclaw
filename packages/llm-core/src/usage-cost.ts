@@ -91,7 +91,9 @@ function selectPricingRates(cost: RawModelCostConfig, promptTokens: number): Mod
 
 /** Price one model call, selecting its tier before billing the separate token buckets. */
 export function calculateUsageCost(
-  usage: Partial<Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite" | "cacheWrite1h">>,
+  usage: Partial<
+    Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite" | "cacheWrite1h" | "cacheWrite12h">
+  >,
   pricing: RawModelCostConfig,
 ): Usage["cost"] {
   const input = finiteOrZero(usage.input);
@@ -100,13 +102,19 @@ export function calculateUsageCost(
   const cacheWrite = finiteOrZero(usage.cacheWrite);
   const rates = selectPricingRates(pricing, input + cacheRead + cacheWrite);
   const cacheWrite1h = Math.min(cacheWrite, Math.max(0, finiteOrZero(usage.cacheWrite1h)));
-  const cacheWrite5m = cacheWrite - cacheWrite1h;
+  const cacheWrite12h = Math.min(
+    cacheWrite - cacheWrite1h,
+    Math.max(0, finiteOrZero(usage.cacheWrite12h)),
+  );
+  const standardWrites = cacheWrite - cacheWrite1h - cacheWrite12h;
   const cost = {
     input: (input * rates.input) / 1_000_000,
     output: (output * rates.output) / 1_000_000,
     cacheRead: (cacheRead * rates.cacheRead) / 1_000_000,
-    // One-hour writes are a subset, priced at twice the selected input rate.
-    cacheWrite: (cacheWrite5m * rates.cacheWrite + cacheWrite1h * rates.input * 2) / 1_000_000,
+    // Extended Responses writes cost twice the standard write rate. Neither subset adds tokens.
+    cacheWrite:
+      ((standardWrites + 2 * cacheWrite12h) * rates.cacheWrite + cacheWrite1h * rates.input * 2) /
+      1_000_000,
     total: 0,
   };
   cost.total = cost.input + cost.output + cost.cacheRead + cost.cacheWrite;

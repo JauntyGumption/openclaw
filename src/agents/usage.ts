@@ -21,6 +21,7 @@ export type UsageLike = {
   cacheRead?: number;
   cacheWrite?: number;
   cacheWrite1h?: number;
+  cacheWrite12h?: number;
   contextUsage?: ContextUsage;
   total?: number;
   // Common alternates across providers/SDKs.
@@ -70,6 +71,7 @@ export type NormalizedUsage = {
   cacheRead?: number;
   cacheWrite?: number;
   cacheWrite1h?: number;
+  cacheWrite12h?: number;
   contextUsage?: ContextUsage;
   reasoningTokens?: number;
   total?: number;
@@ -188,6 +190,7 @@ export function normalizeUsage(raw?: UsageLike | null): NormalizedUsage | undefi
       raw.prompt_tokens_details?.cache_creation_input_tokens,
   );
   const cacheWrite1h = normalizeTokenCount(raw.cacheWrite1h);
+  const cacheWrite12h = normalizeTokenCount(raw.cacheWrite12h);
 
   const directInput = asFiniteNumber(raw.input);
   const rawInputValue =
@@ -293,6 +296,7 @@ export function normalizeUsage(raw?: UsageLike | null): NormalizedUsage | undefi
     cacheRead,
     cacheWrite,
     ...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
+    ...(cacheWrite12h !== undefined && cacheWrite12h <= (cacheWrite ?? 0) ? { cacheWrite12h } : {}),
     ...(cost ? { cost } : {}),
     ...(contextUsage ? { contextUsage } : {}),
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
