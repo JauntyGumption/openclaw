@@ -259,6 +259,7 @@ type ContextEnginePromptCacheUsage = {
 type ContextEnginePromptCacheObservationChangeCode =
   | "aggregateToolResultTruncation"
   | "cacheRetention"
+  | "historyStart"
   | "model"
   | "streamStrategy"
   | "systemPrompt"

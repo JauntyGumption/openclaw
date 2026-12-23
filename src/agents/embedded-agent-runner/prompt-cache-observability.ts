@@ -14,6 +14,7 @@ import type { NormalizedUsage } from "../usage.js";
 type PromptCacheChangeCode =
   | "aggregateToolResultTruncation"
   | "cacheRetention"
+  | "historyStart"
   | "model"
   | "streamStrategy"
   | "systemPrompt"
@@ -63,6 +64,7 @@ export type PromptCacheBreak = {
 };
 
 type PromptCacheTracker = {
+  historyStart?: { session: string; marker: string };
   snapshot: PromptCacheSnapshot;
   lastCacheRead: number | null;
   pendingChanges: PromptCacheChange[] | null;
@@ -268,7 +270,25 @@ export function collectPromptCacheTools(
   return sortPromptCacheToolsByName(snapshots);
 }
 
+// A proxy for a moved history window, not a fingerprint of the provider payload.
+// Never read message bodies or persist message identifiers in cache traces.
+function observeHistoryStart(
+  sessionId: string,
+  history?: readonly { role: string; timestamp?: unknown }[],
+) {
+  const head = history?.[0];
+  const first = head?.role === "compactionSummary" ? history?.[1] : head;
+  if (!head || !first || !Number.isFinite(head.timestamp) || !Number.isFinite(first.timestamp)) {
+    return undefined;
+  }
+  return {
+    session: digestText(sessionId),
+    marker: digestText(JSON.stringify([head.role, head.timestamp, first.role, first.timestamp])),
+  };
+}
+
 export function beginPromptCacheObservation(params: {
+  history?: readonly { role: string; timestamp?: unknown }[];
   sessionId: string;
   promptCacheKey?: string;
   sessionKey?: string;
@@ -298,8 +318,18 @@ export function beginPromptCacheObservation(params: {
     toolNames: tools.map((tool) => tool.name),
   };
   const previous = trackers.get(key);
-  const changes = previous ? diffSnapshots(previous.snapshot, snapshot) : null;
+  const historyStart = observeHistoryStart(params.sessionId, params.history);
+  let changes = previous ? diffSnapshots(previous.snapshot, snapshot) : null;
+  if (
+    historyStart &&
+    previous?.historyStart?.session === historyStart.session &&
+    previous.historyStart.marker !== historyStart.marker
+  ) {
+    changes ??= [];
+    changes.push({ code: "historyStart", detail: "retained history start changed" });
+  }
   setTracker(key, {
+    historyStart,
     snapshot,
     lastCacheRead: previous?.lastCacheRead ?? null,
     pendingChanges: changes,

@@ -284,6 +284,7 @@ export async function prepareEmbeddedAttemptPromptAssembly(input: {
       transport: input.cache.transport,
       systemPrompt: systemPromptText,
       tools: promptCacheTools,
+      history: promptBuildMessages,
     });
     promptCacheChangesForTurn = cacheObservation.changes;
     input.cache.trace?.recordStage("cache:state", {

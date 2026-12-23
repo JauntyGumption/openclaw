@@ -213,6 +213,42 @@ describe("prompt cache observability", () => {
     });
   });
 
+  it("attributes a moving retained start without recording message data or mixing rotating sessions", () => {
+    const params = {
+      sessionId: "same",
+      promptCacheKey: scopedKey("recurring"),
+      provider: "test",
+      modelId: "test",
+      streamStrategy: "test",
+      systemPrompt: "same",
+      tools: [],
+    };
+    const summary = { role: "compactionSummary", timestamp: 13245100, content: "private" };
+    const start = { role: "user", timestamp: 13245101, content: "private" };
+    const history = [summary, start];
+    beginPromptCacheObservation({ ...params, history });
+    completePromptCacheObservation({ ...params, usage: { cacheRead: 15000 } });
+    expect(
+      beginPromptCacheObservation({
+        ...params,
+        history: [...history, { role: "assistant", timestamp: 13245102 }],
+      }).changes,
+    ).toBeNull();
+    const shifted = [summary, { ...start, timestamp: 13245200 }];
+    const turn = beginPromptCacheObservation({ ...params, history: shifted });
+    const drop = completePromptCacheObservation({ ...params, usage: { cacheRead: 1000 } });
+    expect(drop?.changes?.map((change) => change.code)).toEqual(["historyStart"]);
+    expect(JSON.stringify({ turn, drop })).not.toMatch(/13245|private|compactionSummary/);
+    expect(
+      beginPromptCacheObservation({ ...params, history: [start] }).changes?.map(
+        (change) => change.code,
+      ),
+    ).toEqual(["historyStart"]);
+    expect(
+      beginPromptCacheObservation({ ...params, sessionId: "rotated", history }).changes,
+    ).toBeNull();
+  });
+
   it("suppresses cache-break events for small drops", () => {
     beginPromptCacheObservation({
       sessionId: scopedKey("session-1"),
