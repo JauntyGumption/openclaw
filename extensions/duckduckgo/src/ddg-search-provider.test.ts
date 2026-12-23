@@ -379,13 +379,30 @@ describe("duckduckgo web search provider", () => {
       <a class="result__snippet">A fun coding challenge for interview prep.</a>
     `;
 
-    await expect(runHtmlSearch("duckduckgo bot challenge", challengeHtml)).rejects.toThrow(
-      "DuckDuckGo returned a bot-detection challenge.",
-    );
-    const normalPayload = await runHtmlSearch("duckduckgo ordinary challenge result", normalHtml);
-    const [result] = readSearchResults(normalPayload);
-    expect(result?.url).toBe("https://example.com/challenge");
-    expect(result?.title).toContain("Coding Challenge");
-    expect(result?.snippet).toContain("A fun coding challenge for interview prep.");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      await expect(runHtmlSearch("duckduckgo bot challenge", challengeHtml)).rejects.toThrow(
+        "DuckDuckGo returned a bot-detection challenge.",
+      );
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockRejectedValue(new Error("unexpected network"));
+      try {
+        await expect(runActualDuckDuckGoSearch({ query: "different query" })).rejects.toThrow(
+          "cooldown",
+        );
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        fetchSpy.mockRestore();
+      }
+      clock.mockReturnValue(Date.now() + 61_000);
+      const normalPayload = await runHtmlSearch("duckduckgo ordinary challenge result", normalHtml);
+      const [result] = readSearchResults(normalPayload);
+      expect(result?.url).toBe("https://example.com/challenge");
+      expect(result?.title).toContain("Coding Challenge");
+      expect(result?.snippet).toContain("A fun coding challenge for interview prep.");
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

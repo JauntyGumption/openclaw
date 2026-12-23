@@ -20,6 +20,9 @@ import { resolveDdgRegion, resolveDdgSafeSearch, type DdgSafeSearch } from "./co
 
 const DDG_HTML_ENDPOINT = "https://html.duckduckgo.com/html";
 const DEFAULT_TIMEOUT_SECONDS = 20;
+const CHALLENGE_COOLDOWN_MS = 60_000;
+// A challenge is endpoint-wide. Keep existing successful cache entries readable.
+let retryAfter = 0;
 const DDG_HTML_ENTITY_RE =
   /&(?:lt|gt|quot|apos|#39|#x27|#x2F|nbsp|ndash|mdash|hellip|amp|#\d+|#x[0-9a-f]+);/gi;
 const DDG_ENTITY_TEXT: Readonly<Record<string, string>> = {
@@ -155,6 +158,10 @@ export async function runDuckDuckGoSearch(params: {
     return { ...cached.value, cached: true };
   }
 
+  params.signal?.throwIfAborted();
+  if (Date.now() < retryAfter) {
+    throw new Error("DuckDuckGo challenge cooldown. Search is unavailable for up to one minute.");
+  }
   const url = new URL(DDG_HTML_ENDPOINT);
   url.searchParams.set("q", params.query);
   if (region) {
@@ -186,7 +193,10 @@ export async function runDuckDuckGoSearch(params: {
 
       const html = await readDuckDuckGoHtmlResponse(response);
       if (isBotChallenge(html)) {
-        throw new Error("DuckDuckGo returned a bot-detection challenge.");
+        retryAfter = Date.now() + CHALLENGE_COOLDOWN_MS;
+        throw new Error(
+          "DuckDuckGo returned a bot-detection challenge. Pause searches for one minute.",
+        );
       }
       return parseDuckDuckGoHtml(html).slice(0, count);
     },
