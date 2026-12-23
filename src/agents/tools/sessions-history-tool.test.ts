@@ -319,12 +319,44 @@ describe("sessions_history redaction", () => {
     expect(requests).toEqual([]);
   });
 
-  it("rejects offset and messageId together", async () => {
-    const tool = createHistoryToolWithMessage("hello");
+  it.each([0, 7])("uses the anchor even with a populated offset %s", async (offset) => {
+    const requests: CallGatewayRequest[] = [];
+    const tool = createSessionsHistoryTool({
+      config: {},
+      callGateway: async <T = Record<string, unknown>>(request: CallGatewayRequest): Promise<T> => {
+        requests.push(request);
+        return {
+          messages: [{ role: "user", content: "target", __openclaw: { id: "match" } }],
+        } as T;
+      },
+    });
+    const result = await tool.execute("call-1", {
+      sessionKey: "main",
+      sessionId: "owner",
+      messageId: "match",
+      offset,
+      limit: 3,
+      pendingBefore: 2,
+      includeTools: true,
+    });
+    const request = requireGatewayRequest(requests, "chat.history");
+    expect(request.params).toMatchObject({
+      sessionKey: "main",
+      sessionId: "owner",
+      messageId: "match",
+      limit: 3,
+      pendingBefore: 2,
+    });
+    expect(request.params).not.toHaveProperty("offset");
+    expect(result.details).toMatchObject({ messages: [{ content: "target" }] });
+    expect(result.details).not.toHaveProperty("offset");
+  });
 
+  it("does not substitute a tail for a missing transcript anchor", async () => {
+    const tool = createHistoryToolWithMessage("unrelated tail");
     await expect(
-      tool.execute("call-1", { sessionKey: "main", offset: 0, messageId: "message-1" }),
-    ).rejects.toThrow("offset and messageId cannot be used together");
+      tool.execute("call-1", { sessionKey: "main", messageId: "missing" }),
+    ).rejects.toThrow("transcript message ID");
   });
 
   it("rejects sessionId without messageId", async () => {
@@ -398,7 +430,11 @@ describe("sessions_history redaction", () => {
         return {
           messages: [
             { role: "user", content: "before" },
-            { role: "assistant", content: "matching message" },
+            {
+              role: "assistant",
+              content: "matching message",
+              __openclaw: { id: "matching-message" },
+            },
             { role: "user", content: "after" },
           ],
         } as T;

@@ -51,10 +51,22 @@ import {
 const SessionsHistoryToolSchema = Type.Object({
   sessionKey: Type.String(),
   limit: optionalPositiveIntegerSchema(),
-  offset: Type.Optional(Type.Integer({ minimum: 0 })),
+  offset: Type.Optional(
+    Type.Integer({ minimum: 0, description: "Tail-page offset. Ignored with messageId." }),
+  ),
   pendingBefore: optionalPositiveIntegerSchema(),
-  messageId: Type.Optional(Type.String({ minLength: 1 })),
-  sessionId: Type.Optional(Type.String({ minLength: 1 })),
+  messageId: Type.Optional(
+    Type.String({
+      minLength: 1,
+      description: "Exact transcript message ID from session search. Omit for a tail page.",
+    }),
+  ),
+  sessionId: Type.Optional(
+    Type.String({
+      minLength: 1,
+      description: "Transcript owning messageId. Omit without an anchor.",
+    }),
+  ),
   includeTools: Type.Optional(Type.Boolean()),
 });
 
@@ -316,7 +328,9 @@ function capSessionsHistoryAroundMessage(
 ): { items: unknown[]; bytes: number } {
   const anchorIndex = items.findIndex((item) => readHistoryMessageId(item) === messageId);
   if (anchorIndex === -1) {
-    return capArrayByJsonBytes(items, maxBytes);
+    throw new ToolInputError(
+      "No visible entry with that transcript message ID. Check the session search result or omit both messageId and sessionId for a tail page.",
+    );
   }
 
   let start = anchorIndex;
@@ -447,13 +461,12 @@ export function createSessionsHistoryTool(opts?: {
         required: true,
       });
       const limit = readPositiveIntegerParam(params, "limit");
-      const offset = readOffsetParam(params);
+      const requestedOffset = readOffsetParam(params);
       const pendingBefore = readPositiveIntegerParam(params, "pendingBefore");
       const messageId = readToolStringParam(params, "messageId");
       const sessionId = readToolStringParam(params, "sessionId");
-      if (offset !== undefined && messageId) {
-        throw new ToolInputError("offset and messageId cannot be used together");
-      }
+      // A model can populate both optional fields. Only send one paging mode to chat.history.
+      const offset = messageId ? undefined : requestedOffset;
       if (sessionId && !messageId) {
         throw new ToolInputError("sessionId requires messageId");
       }
